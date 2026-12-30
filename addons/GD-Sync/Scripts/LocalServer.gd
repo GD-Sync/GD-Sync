@@ -3,15 +3,19 @@ extends Node
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -56,8 +60,16 @@ var found_lobbies : Dictionary = {}
 
 var peer_client_table : Dictionary = {}
 var lobby_client_table : Dictionary = {}
+var banned_usernames : Dictionary = {}
+var banned_client_ids : Dictionary = {}
 var _lobby_host_id : int = -1
 var _creating_local_lobby : bool = false
+var _lobby_generation : int = 0
+var _broadcast_cursor : int = 0
+var _broadcast_failures : Dictionary = {}
+
+const _LOBBY_TTL_SEC : float = 3.0
+const _NAME_PROBE_SEC : float = 1.25
 
 class Client extends RefCounted:
 	var valid : bool = false
@@ -99,6 +111,10 @@ func _ready() -> void:
 
 func reset_multiplayer() -> void:
 	logger.write_log("Closing local multiplayer.", "[LocalServer]")
+	_lobby_generation += 1
+	_creating_local_lobby = false
+	_broadcast_cursor = 0
+	_broadcast_failures.clear()
 	local_peer.close()
 	local_lobby_timer.stop()
 	set_process(false)
@@ -124,6 +140,8 @@ func _clear_lobby_state() -> void:
 	local_owner_cache.clear()
 	peer_client_table.clear()
 	lobby_client_table.clear()
+	banned_usernames.clear()
+	banned_client_ids.clear()
 	_lobby_host_id = -1
 
 func _bind_local_server_signals() -> void:
@@ -155,14 +173,17 @@ func leave_local_lobby() -> void:
 
 func start_local_peer() -> bool:
 	logger.write_log("Starting local peer.", "[LocalServer]")
+	local_peer.close()
+	local_peer = PacketPeerUDP.new()
+	local_peer.set_broadcast_enabled(true)
 	for port in range(min_port_range, max_port_range):
-		var bind_error : int = local_peer.bind(port)
+		var bind_error : int = local_peer.bind(port, "0.0.0.0")
 		if bind_error == OK:
 			logger.write_log("Local peer binded to port. <"+str(port)+">", "[LocalServer]")
 			local_lobby_timer.start()
 			return true
 	
-	logger.write_error("Local peer war unable to bind to a port.", "[LocalServer]")
+	logger.write_error("Local peer was unable to bind to a port.", "[LocalServer]")
 	return false
 
 func _bind_game_server() -> int:
@@ -192,18 +213,30 @@ func create_local_lobby(name : String, password : String = "", public : bool = t
 	if _creating_local_lobby or local_lobby_name != "":
 		GDSync.lobby_creation_failed.emit.call_deferred(name, ENUMS.LOBBY_CREATION_ERROR.LOBBY_ALREADY_EXISTS)
 		return
+	if !local_peer.is_bound():
+		GDSync.lobby_creation_failed.emit.call_deferred(name, ENUMS.LOBBY_CREATION_ERROR.LOCAL_PORT_ERROR)
+		return
 	
 	_creating_local_lobby = true
-	_ingest_local_broadcasts()
-	if !_network_name_taken(name):
-		await get_tree().create_timer(0.6).timeout
+	var generation : int = _lobby_generation
+	var probe_deadline : int = Time.get_ticks_msec() + int(_NAME_PROBE_SEC * 1000.0)
+	while true:
+		if generation != _lobby_generation:
+			_creating_local_lobby = false
+			return
 		_ingest_local_broadcasts()
+		if _network_name_taken(name) or Time.get_ticks_msec() >= probe_deadline:
+			break
+		await get_tree().create_timer(0.25).timeout
 	_creating_local_lobby = false
+	if generation != _lobby_generation:
+		return
+	if !local_peer.is_bound():
+		GDSync.lobby_creation_failed.emit.call_deferred(name, ENUMS.LOBBY_CREATION_ERROR.LOCAL_PORT_ERROR)
+		return
 	if _network_name_taken(name) or local_lobby_name != "":
 		GDSync.lobby_creation_failed.emit.call_deferred(name, ENUMS.LOBBY_CREATION_ERROR.LOBBY_ALREADY_EXISTS)
 		return
-	
-	local_peer.set_broadcast_enabled(true)
 	
 	var bound_port : int = _bind_game_server()
 	if bound_port < 0:
@@ -218,10 +251,8 @@ func create_local_lobby(name : String, password : String = "", public : bool = t
 	local_lobby_tags = tags
 	local_lobby_data = data
 	
-	var lobby_dict : Dictionary = get_lobby_dictionary()
-	lobby_dict["IP"] = "127.0.0.1"
-	lobby_dict["DetectionTime"] = Time.get_unix_time_from_system()
-	found_lobbies[local_lobby_name] = lobby_dict
+	_store_local_lobby()
+	_send_local_broadcast()
 	
 	_lobby_host_id = GDSync.get_client_id()
 	connection_controller.set_host(_lobby_host_id)
@@ -234,42 +265,68 @@ func join_lobby(name : String, password : String) -> void:
 	logger.write_log("Joining local lobby. <"+name+">", "[LocalServer]")
 	
 	var tries : int = 0
-	while !found_lobbies.has(name) and tries < 5:
-		logger.write_error("Local lobby not found. <"+name+">", "[LocalServer]")
-		tries += 1
-		await get_tree().create_timer(1.0).timeout
-	
-	if found_lobbies.has(name):
-		var lobby_data : Dictionary = found_lobbies[name]
-		var lobby_port : int = lobby_data.get("Port", min_game_port)
-		var connect_err : int = connection_controller.connect_to_local_server(lobby_data["IP"], lobby_port)
-		
-		if connect_err == OK:
-			logger.write_log("Connected to local lobby host.", "[LocalServer]")
-			request_processor.send_client_id()
-			session_controller.broadcast_player_data()
-			request_processor.create_join_lobby_request(name, password)
-			return
+	while tries < 10:
+		_ingest_local_broadcasts()
+		_remove_lost_lobbies()
+		if found_lobbies.has(name):
+			var lobby_data : Dictionary = found_lobbies[name]
+			var lobby_ip : String = str(lobby_data.get("IP", ""))
+			var lobby_port : int = int(lobby_data.get("Port", -1))
+			if lobby_ip.is_empty() or lobby_port <= 0:
+				found_lobbies.erase(name)
+			else:
+				var connect_err : int = connection_controller.connect_to_local_server(lobby_ip, lobby_port)
+				if connect_err == OK:
+					logger.write_log("Connected to local lobby host.", "[LocalServer]")
+					request_processor.send_client_id()
+					session_controller.broadcast_player_data()
+					request_processor.create_join_lobby_request(name, password)
+					return
+				logger.write_error("Unable to connect to discovered lobby. <"+lobby_ip+">", "[LocalServer]")
+				found_lobbies.erase(name)
 		else:
-			logger.write_error("Unable to connect to discovered lobby. <"+str(lobby_data["IP"])+">", "[LocalServer]")
+			logger.write_error("Local lobby not found. <"+name+">", "[LocalServer]")
+		tries += 1
+		if tries >= 10:
+			break
+		await get_tree().create_timer(0.5).timeout
 	
+	session_controller.lobby_join_failed(name)
 	GDSync.lobby_join_failed.emit.call_deferred(name, ENUMS.LOBBY_JOIN_ERROR.LOBBY_DOES_NOT_EXIST)
 
-func get_public_lobbies() -> void:
+func get_public_lobbies(tags : Dictionary = {}) -> void:
+	_update_found_lobbies()
 	var lobbies : Array = []
 	for lobby_data in found_lobbies.values():
-		if lobby_data["Public"]:
-			lobbies.append(lobby_data)
+		if bool(lobby_data.get("Public", false)) and _lobby_matches_tags(lobby_data, tags):
+			lobbies.append(lobby_data.duplicate(true))
 	
 	GDSync.lobbies_received.emit.call_deferred(lobbies)
 
+func _lobby_matches_tags(lobby_data : Dictionary, tags : Dictionary) -> bool:
+	if tags.is_empty():
+		return true
+	var lobby_tags = lobby_data.get("Tags", {})
+	if typeof(lobby_tags) != TYPE_DICTIONARY:
+		return false
+	for key in tags:
+		if !lobby_tags.has(key) or lobby_tags[key] != tags[key]:
+			return false
+	return true
+
 func get_public_lobby(lobby_name : String) -> void:
+	_update_found_lobbies()
 	for lobby_data in found_lobbies.values():
-		if lobby_data["Public"] and lobby_data["Name"] == lobby_name:
-			GDSync.lobby_received.emit.call_deferred(lobby_data)
+		if bool(lobby_data.get("Public", false)) and str(lobby_data.get("Name", "")) == lobby_name:
+			GDSync.lobby_received.emit.call_deferred(lobby_data.duplicate(true))
 			return
 	
 	GDSync.lobby_received.emit.call_deferred({})
+
+func _update_found_lobbies() -> void:
+	_ingest_local_broadcasts()
+	_remove_lost_lobbies()
+	_store_local_lobby()
 
 func _network_name_taken(lobby_name : String) -> bool:
 	if lobby_name == local_lobby_name or !found_lobbies.has(lobby_name):
@@ -277,61 +334,170 @@ func _network_name_taken(lobby_name : String) -> bool:
 	var lobby_data : Dictionary = found_lobbies[lobby_name]
 	if !lobby_data.has("DetectionTime"):
 		return true
-	return Time.get_unix_time_from_system() - float(lobby_data["DetectionTime"]) <= 2.0
+	return Time.get_unix_time_from_system() - float(lobby_data["DetectionTime"]) <= _LOBBY_TTL_SEC
+
+func _as_ipv4(ip : String) -> String:
+	var text : String = ip.strip_edges()
+	if text.begins_with("::ffff:"):
+		var mapped : String = text.substr(7)
+		if _is_ipv4(mapped):
+			return mapped
+	return text
+
+func _is_ipv4(ip : String) -> bool:
+	if ip.contains(":"):
+		return false
+	var parts : PackedStringArray = ip.split(".")
+	if parts.size() != 4:
+		return false
+	for part in parts:
+		if !part.is_valid_int():
+			return false
+		var value : int = int(part)
+		if value < 0 or value > 255:
+			return false
+	return true
 
 func _is_local_address(ip : String) -> bool:
-	if ip == "127.0.0.1" or ip == "::1":
+	var normalized : String = _as_ipv4(ip)
+	if normalized == "127.0.0.1" or normalized == "::1" or normalized == "0.0.0.0":
 		return true
-	return IP.get_local_addresses().has(ip)
+	for address in IP.get_local_addresses():
+		if _as_ipv4(str(address)) == normalized:
+			return true
+	return false
+
+func _is_own_broadcast(lobby_data : Dictionary, server_ip : String) -> bool:
+	if local_lobby_name == "" or local_lobby_port < 0:
+		return false
+	if str(lobby_data.get("Name", "")) != local_lobby_name:
+		return false
+	if int(lobby_data.get("Port", -1)) != local_lobby_port:
+		return false
+	return _is_local_address(server_ip)
+
+func _is_lan_address(ip : String) -> bool:
+	if !_is_ipv4(ip):
+		return false
+	var parts : PackedStringArray = ip.split(".")
+	var first : int = int(parts[0])
+	var second : int = int(parts[1])
+	if first == 10:
+		return true
+	if first == 192 and second == 168:
+		return true
+	if first == 172 and second >= 16 and second <= 31:
+		return true
+	return false
+
+func _get_broadcast_addresses() -> PackedStringArray:
+	var targets : PackedStringArray = PackedStringArray()
+	targets.append("127.0.0.1")
+	for address in IP.get_local_addresses():
+		var ip : String = _as_ipv4(str(address))
+		if !_is_lan_address(ip):
+			continue
+		var parts : PackedStringArray = ip.split(".")
+		parts[3] = "255"
+		var directed : String = ".".join(parts)
+		if !targets.has(directed):
+			targets.append(directed)
+	targets.append("255.255.255.255")
+	return targets
+
+func _store_local_lobby() -> void:
+	if local_lobby_name == "":
+		return
+	var lobby_dict : Dictionary = get_lobby_dictionary()
+	var previous : Dictionary = found_lobbies.get(local_lobby_name, {})
+	var ip : String = str(previous.get("IP", "127.0.0.1"))
+	if ip.is_empty():
+		ip = "127.0.0.1"
+	lobby_dict["IP"] = ip
+	lobby_dict["DetectionTime"] = Time.get_unix_time_from_system()
+	found_lobbies[local_lobby_name] = lobby_dict
+
+func _remove_lost_lobbies() -> void:
+	var now : float = Time.get_unix_time_from_system()
+	var expired : Array = []
+	for lobby_name in found_lobbies:
+		if str(lobby_name) == local_lobby_name:
+			continue
+		var lobby_data : Dictionary = found_lobbies[lobby_name]
+		if !lobby_data.has("DetectionTime") or now - float(lobby_data["DetectionTime"]) > _LOBBY_TTL_SEC:
+			expired.append(lobby_name)
+	for lobby_name in expired:
+		found_lobbies.erase(lobby_name)
+		logger.write_log("Local lobby lost. <"+str(lobby_name)+">", "[LocalServer]")
 
 func _ingest_local_broadcasts() -> void:
+	if !local_peer.is_bound():
+		return
+	var now : float = Time.get_unix_time_from_system()
 	while local_peer.get_available_packet_count() > 0:
-		var server_ip : String = local_peer.get_packet_ip()
-		var port : int = local_peer.get_packet_port()
 		var bytes : PackedByteArray = local_peer.get_packet()
-		
-		if server_ip == '' or port <= 0:
+		var server_ip : String = _as_ipv4(local_peer.get_packet_ip())
+		var source_port : int = local_peer.get_packet_port()
+		if bytes.is_empty() or server_ip.is_empty() or source_port <= 0:
 			continue
 		var parsed = bytes_to_var(bytes)
 		if typeof(parsed) != TYPE_DICTIONARY or !parsed.has("Name"):
 			continue
 		var lobby_data : Dictionary = parsed
 		var heard_name : String = str(lobby_data["Name"])
-		if local_lobby_name != "" and heard_name == local_lobby_name:
-			if _is_local_address(server_ip) and int(lobby_data.get("Port", -1)) == local_lobby_port:
-				if found_lobbies.has(heard_name):
-					found_lobbies[heard_name]["DetectionTime"] = Time.get_unix_time_from_system()
+		if heard_name.is_empty():
 			continue
+		if _is_own_broadcast(lobby_data, server_ip):
+			if found_lobbies.has(heard_name):
+				found_lobbies[heard_name]["DetectionTime"] = now
+			continue
+		if local_lobby_name != "" and heard_name == local_lobby_name:
+			continue
+		var game_port : int = int(lobby_data.get("Port", -1))
+		if game_port <= 0:
+			continue
+		lobby_data["Name"] = heard_name
+		lobby_data["IP"] = server_ip
+		lobby_data["Port"] = game_port
+		lobby_data["DetectionTime"] = now
 		if !found_lobbies.has(heard_name):
 			logger.write_log("Discovered local lobby. <"+server_ip+"><"+heard_name+">", "[LocalServer]")
-		lobby_data["IP"] = server_ip
-		lobby_data["DetectionTime"] = Time.get_unix_time_from_system()
 		found_lobbies[heard_name] = lobby_data
+
+func _send_local_broadcast() -> void:
+	if local_lobby_name == "" or !local_peer.is_bound():
+		return
+	var payload : PackedByteArray = var_to_bytes(get_lobby_dictionary())
+	var span : int = max_port_range - min_port_range
+	if span <= 0:
+		return
+	var start : int = _broadcast_cursor % span
+	_broadcast_cursor = (_broadcast_cursor + 1) % span
+	var socket_busy : bool = false
+	for address in _get_broadcast_addresses():
+		if socket_busy:
+			break
+		for offset in span:
+			var port : int = min_port_range + ((start + offset) % span)
+			if local_peer.set_dest_address(address, port) != OK:
+				continue
+			var send_error : int = local_peer.put_packet(payload)
+			if send_error == OK:
+				_broadcast_failures.erase(address)
+				continue
+			if send_error == ERR_BUSY:
+				socket_busy = true
+				break
+			if !_broadcast_failures.has(address):
+				_broadcast_failures[address] = true
+				logger.write_error("Local lobby broadcast failed. <"+address+"><"+str(send_error)+">", "[LocalServer]")
 
 func perform_local_scan() -> void:
 	local_lobby_timer.start()
 	_ingest_local_broadcasts()
-	
-	var expired : Array = []
-	for lobby_name in found_lobbies:
-		var lobby_data : Dictionary = found_lobbies[lobby_name]
-		if !lobby_data.has("DetectionTime"): continue
-		if Time.get_unix_time_from_system() - lobby_data["DetectionTime"] > 2.0:
-			expired.append(lobby_name)
-	for lobby_name in expired:
-		found_lobbies.erase(lobby_name)
-		logger.write_log("Local lobby lost. <"+lobby_name+">", "[LocalServer]")
-	
-	if local_lobby_name != "":
-		if found_lobbies.has(local_lobby_name):
-			var lobby_dict : Dictionary = get_lobby_dictionary()
-			lobby_dict["IP"] = found_lobbies[local_lobby_name].get("IP", "127.0.0.1")
-			lobby_dict["DetectionTime"] = Time.get_unix_time_from_system()
-			found_lobbies[local_lobby_name] = lobby_dict
-		for port in range(min_port_range, max_port_range):
-			var bind_error : int = local_peer.set_dest_address("255.255.255.255", port)
-			if bind_error == OK:
-				local_peer.put_packet(var_to_bytes(get_lobby_dictionary()))
+	_remove_lost_lobbies()
+	_store_local_lobby()
+	_send_local_broadcast()
 
 func is_local_server() -> bool:
 	return local_lobby_name != ""
@@ -444,6 +610,8 @@ func _process(delta: float) -> void:
 								erase_player_data_request(from, request)
 							ENUMS.REQUEST_TYPE.KICK_PLAYER:
 								kick_player(from, request)
+							ENUMS.REQUEST_TYPE.BAN_PLAYER:
+								ban_player(from, request)
 							ENUMS.REQUEST_TYPE.CHANGE_PASSWORD:
 								change_password(from, request)
 							ENUMS.REQUEST_TYPE.CHANGE_LOBBY_NAME:
@@ -481,6 +649,20 @@ func get_target_peers(request : Array, from : Client) -> Array:
 	return targets
 
 func send_message(message : int, client : Client, value = null, value2 = null, value3 = null) -> void:
+	if client == null:
+		return
+	if message == ENUMS.MESSAGE_TYPE.LOBBY_CREATION_FAILED or message == ENUMS.MESSAGE_TYPE.LOBBY_JOIN_FAILED:
+		_send_message_later(message, client, value, value2, value3)
+		return
+	_send_message_now(message, client, value, value2, value3)
+
+func _send_message_later(message : int, client : Client, value = null, value2 = null, value3 = null) -> void:
+	await get_tree().create_timer(0.5).timeout
+	if client == null or !is_instance_valid(client):
+		return
+	_send_message_now(message, client, value, value2, value3)
+
+func _send_message_now(message : int, client : Client, value = null, value2 = null, value3 = null) -> void:
 	if client == null:
 		return
 	if value3 != null:
@@ -536,6 +718,9 @@ func join_lobby_request(from : Client, request : Array) -> void:
 			if client.username == from.username:
 				send_message(ENUMS.MESSAGE_TYPE.LOBBY_JOIN_FAILED, from, local_lobby_name, ENUMS.LOBBY_JOIN_ERROR.DUPLICATE_USERNAME)
 				return
+	if banned_client_ids.has(from.client_id) or (!from.username.is_empty() and banned_usernames.has(from.username)):
+		send_message(ENUMS.MESSAGE_TYPE.LOBBY_JOIN_FAILED, from, local_lobby_name, ENUMS.LOBBY_JOIN_ERROR.BANNED)
+		return
 	
 	from.valid = true
 	lobby_client_table[from.client_id] = from
@@ -574,7 +759,7 @@ func leave_lobby_request(from : Client) -> void:
 			for client_id in lobby_client_table:
 				var other_client : Client = lobby_client_table[client_id]
 				if other_client != from:
-					send_message(ENUMS.MESSAGE_TYPE.KICKED, other_client)
+					send_message(ENUMS.MESSAGE_TYPE.KICKED, other_client, "The host left")
 			_flush_outgoing_requests()
 			_close_lobby_server()
 			return
@@ -674,6 +859,19 @@ func erase_player_data_request(from : Client, request : Array) -> void:
 			send_message(ENUMS.MESSAGE_TYPE.PLAYER_DATA_RECEIVED, client, from.collect_player_data())
 			send_message(ENUMS.MESSAGE_TYPE.PLAYER_DATA_CHANGED, client, from.client_id, key)
 
+func ban_player(from : Client, request : Array) -> void:
+	var client_id : int = request[ENUMS.DATA.NAME]
+	if from.client_id != GDSync.get_client_id(): return
+	if client_id == from.client_id: return
+	var banned_client : Client = lobby_client_table.get(client_id, null)
+	if banned_client == null: return
+	banned_client_ids[client_id] = true
+	if !banned_client.username.is_empty():
+		banned_usernames[banned_client.username] = true
+	if request.size() < 3 or str(request[ENUMS.DATA.VALUE]).is_empty():
+		request = [request[0], client_id, "Banned"]
+	kick_player(from, request)
+
 func kick_player(from : Client, request : Array) -> void:
 	var client_id : int = request[ENUMS.DATA.NAME]
 	var reason : String = ""
@@ -702,7 +900,17 @@ func change_password(from : Client, request : Array) -> void:
 func change_lobby_name(from : Client, request : Array) -> void:
 	if(from.client_id != GDSync.get_client_id()): return
 	var name : String = request[ENUMS.DATA.NAME]
+	if name == local_lobby_name:
+		return
+	if local_lobby_name != "":
+		found_lobbies.erase(local_lobby_name)
 	local_lobby_name = name
+	for client in lobby_client_table.values():
+		send_message(ENUMS.MESSAGE_TYPE.LOBBY_NAME_CHANGED, client, name)
+	if local_lobby_port < 0:
+		return
+	_store_local_lobby()
+	_send_local_broadcast()
 
 func _get_lobby_player_count() -> int:
 	var count : int = lobby_client_table.size()

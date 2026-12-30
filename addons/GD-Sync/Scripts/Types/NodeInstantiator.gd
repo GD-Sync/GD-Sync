@@ -6,15 +6,19 @@ class_name NodeInstantiator
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -39,7 +43,7 @@ func instantiate_node() -> Node:
 	else:
 		add_child(node)
 	
-	_send_remote_instantiate.call_deferred(node, _original_properties)
+	_send_remote_instantiate.call_deferred(node, _original_properties, str(node.get_parent().get_path()))
 	_call_multiplayer_ready(node)
 	node_instantiated.emit(node)
 	return node
@@ -99,6 +103,8 @@ var _original_properties = null
 
 var replicate_settings = null
 
+var _sends_target : bool = false
+
 func _ready() -> void:
 	if Engine.is_editor_hint(): return
 	
@@ -112,7 +118,7 @@ func _ready() -> void:
 	elif spawn_type == SPAWN_TYPE.NODE_PATH:
 		target = get_node(target_location)
 	
-	target_path = str(target.get_path())
+	target_path = str(target.get_path()) if target != null else ""
 	
 	if replicate_settings == null:
 		replicate_settings = [
@@ -120,7 +126,7 @@ func _ready() -> void:
 			sync_starting_changes,
 			excluded_properties,
 			scene.resource_path if scene != null else null,
-			target.get_path(),
+			NodePath(target_path),
 			{}
 		]
 
@@ -158,7 +164,7 @@ func _await_id_deletion(node : Node) -> void:
 	if replicate_on_join:
 		GDSync._node_tracker.deregister_replication(node)
 
-func _send_remote_instantiate(node : Node, starting_properties : Dictionary) -> void:
+func _send_remote_instantiate(node : Node, starting_properties : Dictionary, parent_path : String) -> void:
 	var changed_properties : Dictionary = {}
 	
 	if sync_starting_changes:
@@ -178,6 +184,8 @@ func _send_remote_instantiate(node : Node, starting_properties : Dictionary) -> 
 				if _contains_object(new_value): continue
 				changed_properties[name] = new_value
 	
+	if _sends_target:
+		GDSync.call_func(_set_target_remote, parent_path)
 	GDSync.call_func(_instantiate_remote, node.get_meta("GDID"), changed_properties)
 	node.propagate_call("remove_meta", ["PauseSync"])
 
@@ -201,6 +209,16 @@ func _set_target_remote(target_path : String) -> void:
 	target = get_node_or_null(target_path)
 
 func _instantiate_remote(id : int, changed_properties : Dictionary) -> void:
+	if !is_instance_valid(target):
+		target = get_node_or_null(target_path)
+	if target == null:
+		GDSync._node_tracker.spawn_when_parent_exists(self, target_path, id, changed_properties)
+		return
+	_spawn_remote(target, id, changed_properties)
+
+func _spawn_remote(parent : Node, id : int, changed_properties : Dictionary) -> void:
+	if is_instance_valid(_node_id_list.get(id)):
+		return
 	var instantiator_path : String = str(get_path())
 	var node : Node = scene.instantiate()
 	read_original_properties(node)
@@ -212,16 +230,7 @@ func _instantiate_remote(id : int, changed_properties : Dictionary) -> void:
 	_await_id_deletion(node)
 	node.name = str(id)
 	
-	if !is_instance_valid(target):
-		target = get_node_or_null(target_path)
-	if target == null:
-		push_error("Instantiate failed, target not found")
-		return
-	
-	if target:
-		target.add_child(node)
-	else:
-		add_child(node)
+	parent.add_child(node)
 	
 	for name in changed_properties:
 		node.set(name, changed_properties[name])

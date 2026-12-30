@@ -1,0 +1,55 @@
+[gd_scene load_steps=2 format=3 uid="uid://fmqbtrwmykpqd"]
+
+[ext_resource type="Script" path="res://GD-SyncTemplates/CloudSave/save_slot_label.gd" id="1_bcrrs"]
+
+[node name="SaveSlotLabel" type="HBoxContainer"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+size_flags_horizontal = 3
+script = ExtResource("1_bcrrs")
+
+[node name="SlotName" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Slot 1"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="SavedAt" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Empty"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="Buttons" type="HBoxContainer" parent="."]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 40)
+alignment = 2
+
+[node name="SaveButton" type="Button" parent="Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "SAVE"
+
+[node name="LoadButton" type="Button" parent="Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "LOAD"
+
+[node name="DeleteButton" type="Button" parent="Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "DELETE"
+
+[connection signal="pressed" from="Buttons/SaveButton" to="." method="_on_save_button_pressed"]
+[connection signal="pressed" from="Buttons/LoadButton" to="." method="_on_load_button_pressed"]
+[connection signal="pressed" from="Buttons/DeleteButton" to="." method="_on_delete_button_pressed"]

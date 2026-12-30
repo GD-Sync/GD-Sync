@@ -3,15 +3,19 @@ class_name ENUMS
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -96,6 +100,17 @@ enum REQUEST_TYPE
 	JOIN_LOBBY_WITH_TICKET,
 	COMMIT_SERVER_SWITCH,
 	TUNNEL_TO,
+	BAN_PLAYER,
+	RECORD_STATISTICS,
+	SET_ACCOUNT,
+	PARTY_CREATE,
+	PARTY_JOIN,
+	PARTY_LEAVE,
+	PARTY_KICK,
+	PARTY_SET_LEADER,
+	PARTY_SET_DATA,
+	PARTY_SET_OPEN,
+	PARTY_INVITE,
 }
 
 enum MESSAGE_TYPE
@@ -140,12 +155,20 @@ enum MESSAGE_TYPE
 	TUNNEL_READY,
 	TUNNEL_FAILED,
 	TUNNEL_LOCAL,
+	SERVER_DISCONNECT,
+	STATISTIC_REJECTED,
+	NOTIFICATION,
+	PARTY_UPDATED,
+	PARTY_JOIN_FAILED,
+	PARTY_LEFT,
+	PARTY_SWITCH_SERVER,
 }
 
 enum SETTING
 {
 	API_VERSION,
 	USE_SENDER_ID,
+	CLIENT_OPTIONS,
 }
 
 enum EXPOSE_PERMISSION
@@ -153,6 +176,7 @@ enum EXPOSE_PERMISSION
 	ANYONE = 0,
 	HOST = 1,
 	CLIENT = 2,
+	OWNER = 3,
 }
 
 enum DATA
@@ -209,6 +233,7 @@ enum INTERNAL_MESSAGE
 	LOBBY_DELETED,
 	REQUEST_LOBBIES,
 	INCREASE_DATA_USAGE,
+	NOTIFY_ACCOUNT,
 }
 
 enum CONNECTION_FAILED
@@ -216,6 +241,7 @@ enum CONNECTION_FAILED
 	INVALID_PUBLIC_KEY,
 	TIMEOUT,
 	LOCAL_PORT_ERROR,
+	WEB_LOCAL_UNSUPPORTED,
 }
 
 enum LOBBY_CREATION_ERROR
@@ -228,6 +254,10 @@ enum LOBBY_CREATION_ERROR
 	DATA_TOO_LARGE,
 	ON_COOLDOWN,
 	LOCAL_PORT_ERROR,
+	NOT_PARTY_LEADER,
+	PARTY_MEMBER_IN_LOBBY,
+	PARTY_BUSY,
+	PLAYER_LIMIT_BELOW_PARTY_SIZE,
 }
 
 enum LOBBY_JOIN_ERROR
@@ -237,6 +267,10 @@ enum LOBBY_JOIN_ERROR
 	LOBBY_IS_FULL,
 	INCORRECT_PASSWORD,
 	DUPLICATE_USERNAME,
+	BANNED,
+	NOT_PARTY_LEADER,
+	PARTY_MEMBER_IN_LOBBY,
+	PARTY_BUSY,
 }
 
 enum LOBBY_NAME_CHANGE_ERROR {
@@ -267,6 +301,8 @@ enum MATCHMAKING_ERROR {
 	TIMEOUT,
 	UNSUPPORTED_LOCAL,
 	JOIN_FAILED,
+	NOT_PARTY_LEADER,
+	PARTY_BUSY,
 }
 
 enum LOBBY_SWITCH_ERROR {
@@ -370,6 +406,7 @@ enum ACCOUNT_LOGIN_RESPONSE_CODE
 	NOT_VERIFIED,
 	EXPIRED_SESSION,
 	BANNED,
+	STEAM_ONLY_ACCOUNT,
 }
 
 enum ACCOUNT_LOGOUT_RESPONSE_CODE
@@ -717,4 +754,71 @@ enum ACCOUNT_BAN_RESPONSE_CODE
 	NO_DATABASE,
 	NOT_LOGGED_IN,
 	STORAGE_FULL,
+}
+
+enum NOTIFICATION_TYPE
+{
+	LOGIN_ELSEWHERE,
+	PARTY_INVITE,
+	LOBBY_INVITE,
+	FRIEND_REQUEST,
+	FRIEND_ACCEPTED,
+}
+
+enum STATISTIC_ERROR
+{
+	INVALID_NAME,
+	INVALID_VALUE,
+	NOT_AVAILABLE_ON_PLAN,
+	LIMIT_REACHED,
+	RATE_LIMITED,
+}
+
+enum PARTY_ERROR
+{
+	PARTY_DOES_NOT_EXIST,
+	PARTY_IS_FULL,
+	PARTY_IS_CLOSED,
+	PARTY_IS_BUSY,
+	ALREADY_IN_PARTY,
+	NOT_IN_PARTY,
+	NOT_LEADER,
+	INVALID_REQUEST,
+	SWITCH_FAILED,
+	UNSUPPORTED_LOCAL,
+}
+
+enum PARTY_LEAVE_REASON
+{
+	LEFT,
+	KICKED,
+	DISBANDED,
+	DISCONNECTED,
+}
+
+enum ACCOUNT_CREATE_WITH_STEAM_RESPONSE_CODE
+{
+	SUCCESS,
+	NO_RESPONSE_FROM_SERVER,
+	DATA_CAP_REACHED,
+	RATE_LIMIT_EXCEEDED,
+	NO_DATABASE,
+	STORAGE_FULL,
+	STEAM_ERROR,
+	ACCOUNT_ALREADY_EXISTS,
+	INVALID_USERNAME,
+	USERNAME_ALREADY_EXISTS,
+	USERNAME_TOO_SHORT,
+	USERNAME_TOO_LONG,
+	BANNED,
+}
+
+enum ACCOUNT_GET_PARTY_INVITATIONS_RESPONSE_CODE
+{
+	SUCCESS,
+	NO_RESPONSE_FROM_SERVER,
+	DATA_CAP_REACHED,
+	RATE_LIMIT_EXCEEDED,
+	NO_DATABASE,
+	NOT_LOGGED_IN,
 }

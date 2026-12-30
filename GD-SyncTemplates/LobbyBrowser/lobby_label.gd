@@ -2,12 +2,13 @@ extends HBoxContainer
 
 signal join_pressed(lobby_name : String, has_password : bool)
 
+var lobby_name : String
 var has_password : bool
 
 func set_lobby_data(data : Dictionary):
-	name = data["Name"]
+	lobby_name = data["Name"]
 	has_password = data["HasPassword"]
-	%LobbyName.text = name
+	%LobbyName.text = lobby_name
 	%PlayerCount.text = str(data["PlayerCount"])+"/"+str(data["PlayerLimit"])
 	%PasswordProtected.text = str(has_password).capitalize()
 	%Open.text = str(data["Open"]).capitalize()
@@ -19,4 +20,4 @@ func set_lobby_data(data : Dictionary):
 
 
 func _on_join_button_pressed():
-	join_pressed.emit(name, has_password)
+	join_pressed.emit(lobby_name, has_password)

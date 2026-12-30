@@ -6,15 +6,19 @@ class_name PropertySynchronizer
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -42,12 +46,16 @@ func synchronize(forced : bool = true, force_reliable : bool = false) -> void:
 				_sync_received,
 				property_index,
 				new_property,
-				GDSync.get_multiplayer_time(),
+				_stamp_send(property_data),
 			]
 			if force_reliable or reliable:
+				property_data["Unconfirmed"] = false
 				GDSync.call_func_relevant.callv(parameters)
 			else:
+				property_data["Unconfirmed"] = true
 				GDSync.call_func_relevant_unreliable.callv(parameters)
+		elif property_data["Unconfirmed"]:
+			_confirm_settled_value(property_index, property_data, new_property)
 
 ## Temporarily pauses interpolation for [param seconds]. Useful when teleporting a Node from one spot to another to prevent it from gliding there.
 func pause_interpolation(seconds : float) -> void:
@@ -127,6 +135,8 @@ var interpolated : bool = false :
 ## How fast the chosen property is interpolated. 
 ## [br][br]It is recommended to keep 
 ## this number the same or slightly higher than the [member refresh_rate].
+## [br][br]The smoothing looks the same at every frame rate.
+## At 60 or higher the property snaps to the received value.
 var interpolation_speed : float = 1.0
 
 ## If enabled, properties will be extrapolated. This will attempt to slightly mask latency by predicting the next value of the synchronized properties. 
@@ -137,6 +147,7 @@ var extrapolated : bool = false :
 		notify_property_list_changed()
 
 ## The maximum amount of time in seconds that extrapolation may predict.
+## Prediction also ends shortly after an expected update did not arrive.
 var max_extrapolation_time : float = 0.2
 
 var GDSync
@@ -150,9 +161,19 @@ var _should_broadcast : bool = false
 var _last_owner : int = -1
 var _user_wants_interpolation : bool = false
 var _interest_reentry_restore_token : int = 0
+var _interpolation_pauses : int = 0
 
 var _property_lookup : Dictionary = {}
 var _property_paths : PackedStringArray = []
+
+const _INTERPOLATION_REFERENCE_FPS : float = 60.0
+const _EXTRAPOLATION_GROWTH_INTERVALS : float = 1.25
+const _EXTRAPOLATION_REST_INTERVALS : float = 3.0
+const _EXTRAPOLATION_RESTART_INTERVALS : float = 4.0
+const _EXTRAPOLATION_MAX_ACCELERATION : float = 2.0
+
+const _SETTLE_MSEC : int = 200
+const _OUTDATED_WINDOW : float = 0.5
 
 const _VECTOR2_COMPONENTS : Array[String] = ["x", "y"]
 const _VECTOR3_COMPONENTS : Array[String] = ["x", "y", "z"]
@@ -197,9 +218,12 @@ func _ready() -> void:
 			_user_wants_interpolation = false
 
 func _pause_interpolation_remote(seconds : float) -> void:
-	interpolated = false
+	_interpolation_pauses += 1
 	await get_tree().create_timer(seconds).timeout
-	interpolated = true
+	_interpolation_pauses -= 1
+
+func _is_interpolating() -> bool:
+	return interpolated and _interpolation_pauses == 0
 
 func _set_properties(p : PackedStringArray) -> void:
 	properties = p
@@ -219,6 +243,7 @@ func _host_changed(is_host : bool, new_host_id : int) -> void:
 
 func _update_sync_mode() -> void:
 	if Engine.is_editor_hint() || GDSync == null: return
+	var was_broadcasting : bool = _should_broadcast
 	var is_host : bool = GDSync.is_host()
 	var is_owner : bool = GDSync.is_gdsync_owner(self)
 	match (broadcast):
@@ -237,6 +262,12 @@ func _update_sync_mode() -> void:
 			_should_broadcast = true
 		BROADCAST_MODE.NEVER:
 			_should_broadcast = false
+	
+	if _should_broadcast and !was_broadcasting:
+		for property_data in _property_lookup.values():
+			if property_data["TargetValue"] != null:
+				property_data["Unconfirmed"] = true
+				_stamp_send(property_data)
 
 func _process(delta : float) -> void:
 	_check_property_states(delta)
@@ -250,8 +281,8 @@ func _check_property_states(delta : float) -> void:
 		if _may_synchronize(delta):
 			synchronize(false)
 	else:
-		if interpolated: _interpolate(delta)
 		if extrapolated: _extrapolate(delta)
+		if _is_interpolating(): _interpolate(delta)
 
 func _check_property_changed(property_data : Dictionary, new_property) -> bool:
 	if property_data["Type"] == TYPE_DICTIONARY:
@@ -276,6 +307,38 @@ func _may_synchronize(delta : float) -> bool:
 		_current_cooldown += _cooldown
 		return true
 	return false
+
+func _stamp_send(property_data : Dictionary) -> float:
+	var send_time : float = GDSync.get_multiplayer_time()
+	var last_send_time : float = property_data["SendTime"]
+	if send_time < last_send_time and last_send_time - send_time < _OUTDATED_WINDOW:
+		send_time = last_send_time + 0.001
+	property_data["SendTime"] = send_time
+	property_data["SendMsec"] = Time.get_ticks_msec()
+	return send_time
+
+func _confirm_settled_value(property_index : int, property_data : Dictionary, value) -> void:
+	var elapsed : int = Time.get_ticks_msec() - property_data["SendMsec"]
+	if elapsed < _SETTLE_MSEC:
+		return
+	property_data["Unconfirmed"] = false
+	var send_time : float = property_data["SendTime"] if elapsed < _SETTLE_MSEC * 10 else _stamp_send(property_data)
+	GDSync.call_func_relevant(_sync_received, property_index, value, send_time)
+
+func _is_outdated(property_data : Dictionary, new_value, send_time : float) -> bool:
+	var sender : int = GDSync.get_sender_id()
+	if property_data["Sender"] != sender:
+		property_data["Sender"] = sender
+		property_data["SenderRepeats"] = false
+		return false
+	
+	var age : float = property_data["LastSyncTime"] - send_time
+	if age == 0.0:
+		var received = property_data["ReceivedValue"]
+		if typeof(received) == typeof(new_value) and received == new_value:
+			property_data["SenderRepeats"] = true
+			return true
+	return property_data["SenderRepeats"] and age > 0.0 and age < _OUTDATED_WINDOW
 
 func _client_joined(client_id : int) -> void:
 	if GDSync._interest_manager.has_interest_object(self):
@@ -308,7 +371,7 @@ func _interest_object_client_entered(client_id : int) -> void:
 			_sync_received,
 			property_index,
 			_get_sync_value(property_name),
-			GDSync.get_multiplayer_time(),
+			_stamp_send(_property_lookup[property_name]),
 			true
 		)
 
@@ -322,20 +385,21 @@ func _sync_received(property_index : int, new_value, send_time : float, force_sn
 	if !_property_lookup.has(property_name): return
 	
 	var property_data : Dictionary = _property_lookup[property_name]
-	property_data["LastValue"] = property_data["TargetValue"]
+	if _is_outdated(property_data, new_value, send_time) and !force_snap: return
+	if extrapolated:
+		_update_velocity(property_name, property_data, new_value, send_time, force_snap or _interpolation_pauses > 0)
 	property_data["TargetValue"] = new_value
 	property_data["ReceivedValue"] = new_value
 	property_data["LastSyncTime"] = send_time
 	
 	if force_snap:
 		_interest_reentry_restore_token += 1
-		property_data["LastValue"] = new_value
 		_set_sync_value(property_name, new_value)
 		value_changed.emit(property_name, new_value)
 		call_deferred("_restore_interpolation_after_interest_reentry")
 		return
 	
-	if !interpolated || !property_data["IsFloating"]:
+	if !_is_interpolating() || !property_data["IsFloating"]:
 		_set_sync_value(property_name, new_value)
 		value_changed.emit(property_name, new_value)
 
@@ -389,8 +453,16 @@ func _create_property_metadata(property_path : String, property_list : Array) ->
 	var property_data : Dictionary = {
 		"TargetValue" : null,
 		"ReceivedValue" : null,
-		"LastValue" : null,
+		"SmoothedValue" : 0.0,
+		"Velocity" : null,
+		"Speed" : 0.0,
 		"LastSyncTime" : 0.0,
+		"Sender" : -1,
+		"SenderRepeats" : false,
+		"SendTime" : 0.0,
+		"SendMsec" : 0,
+		"Unconfirmed" : false,
+		"LastReceivedMsec" : 0,
 		"Type" : -1,
 		"IsFloating" : false,
 		"Exists" : false,
@@ -484,22 +556,9 @@ func _rotation_delta(last, target, type : int):
 			)
 	return target - last
 
-func _extrapolate_rotation_value(target, delta, extrapolate_time : float, type : int):
-	match type:
-		TYPE_FLOAT:
-			return target + delta * extrapolate_time
-		TYPE_VECTOR2:
-			return Vector2(
-				target.x + delta.x * extrapolate_time,
-				target.y + delta.y * extrapolate_time
-			)
-		TYPE_VECTOR3:
-			return Vector3(
-				target.x + delta.x * extrapolate_time,
-				target.y + delta.y * extrapolate_time,
-				target.z + delta.z * extrapolate_time
-			)
-	return target
+func _interpolation_weight(delta : float) -> float:
+	var remaining : float = 1.0 - clampf(interpolation_speed / _INTERPOLATION_REFERENCE_FPS, 0.0, 1.0)
+	return 1.0 - pow(remaining, delta * _INTERPOLATION_REFERENCE_FPS)
 
 func _interpolate(delta : float) -> void:
 	for property_name in _property_lookup:
@@ -511,7 +570,7 @@ func _interpolate(delta : float) -> void:
 		
 		if current_value == null || target_value == null: continue
 		
-		var weight : float = delta * interpolation_speed
+		var weight : float = _interpolation_weight(delta)
 		var property_type : int = property_data["Type"]
 		var lerped_value
 		
@@ -525,6 +584,12 @@ func _interpolate(delta : float) -> void:
 			_set_sync_value(property_name, lerped_value)
 			
 			node.scale = scale
+		elif property_type == TYPE_INT:
+			if roundi(property_data["SmoothedValue"]) != current_value:
+				property_data["SmoothedValue"] = float(current_value)
+			property_data["SmoothedValue"] = lerpf(property_data["SmoothedValue"], target_value, weight)
+			lerped_value = roundi(property_data["SmoothedValue"])
+			_set_sync_value(property_name, lerped_value)
 		elif _is_angle_rotation_property(property_name, property_type):
 			lerped_value = _lerp_rotation_value(current_value, target_value, weight, property_type)
 			_set_sync_value(property_name, lerped_value)
@@ -534,28 +599,53 @@ func _interpolate(delta : float) -> void:
 		
 		value_changed.emit(property_name, lerped_value)
 
+func _can_extrapolate(property_type : int) -> bool:
+	return (
+		property_type == TYPE_FLOAT
+		or property_type == TYPE_VECTOR2
+		or property_type == TYPE_VECTOR3
+		or property_type == TYPE_VECTOR4
+	)
+
+func _update_velocity(property_name : String, property_data : Dictionary, new_value, send_time : float, jumped : bool) -> void:
+	var last_value = property_data["ReceivedValue"]
+	var elapsed : float = send_time - property_data["LastSyncTime"]
+	property_data["LastReceivedMsec"] = Time.get_ticks_msec()
+	property_data["Velocity"] = null
+	
+	var property_type : int = property_data["Type"]
+	if jumped or last_value == null or elapsed <= 0.0 or !_can_extrapolate(property_type):
+		return
+	
+	var change
+	if _is_angle_rotation_property(property_name, property_type):
+		change = _rotation_delta(last_value, new_value, property_type)
+	else:
+		change = new_value - last_value
+	
+	var was_at_rest : bool = elapsed > _cooldown * _EXTRAPOLATION_RESTART_INTERVALS
+	var velocity = change / (_cooldown if was_at_rest else maxf(elapsed, _cooldown * 0.5))
+	var speed : float = absf(velocity) if property_type == TYPE_FLOAT else velocity.length()
+	var speed_limit : float = property_data["Speed"] * _EXTRAPOLATION_MAX_ACCELERATION
+	property_data["Speed"] = speed
+	if was_at_rest:
+		return
+	property_data["Velocity"] = velocity * (speed_limit / speed) if speed > speed_limit else velocity
+
 func _extrapolate(delta : float) -> void:
 	for property_name in _property_lookup:
 		var property_data : Dictionary = _property_lookup[property_name]
-		if !property_data["IsFloating"]: continue
+		var velocity = property_data["Velocity"]
+		if velocity == null: continue
 		
-		var last_value = property_data.get("LastValue")
-		var target_value = property_data.get("ReceivedValue")
+		var waited : float = (Time.get_ticks_msec() - property_data["LastReceivedMsec"]) / 1000.0
+		if waited > _cooldown * _EXTRAPOLATION_REST_INTERVALS:
+			property_data["TargetValue"] = property_data["ReceivedValue"]
+			continue
 		
-		if last_value == null || target_value == null: continue
-		var extrapolate_time : float = min(GDSync.get_multiplayer_time()-property_data["LastSyncTime"], max_extrapolation_time)
-		var property_type : int = property_data["Type"]
-		
-		if _is_angle_rotation_property(property_name, property_type):
-			var angular_delta = _rotation_delta(last_value, target_value, property_type)
-			property_data["TargetValue"] = _extrapolate_rotation_value(target_value, angular_delta, extrapolate_time, property_type)
-		elif (
-			property_type == TYPE_FLOAT
-			or property_type == TYPE_VECTOR2
-			or property_type == TYPE_VECTOR3
-			or property_type == TYPE_VECTOR4
-		):
-			property_data["TargetValue"] = target_value + (target_value - last_value) * extrapolate_time
+		var overdue : float = maxf(waited - _cooldown * _EXTRAPOLATION_GROWTH_INTERVALS, 0.0)
+		var age : float = GDSync.get_multiplayer_time() - property_data["LastSyncTime"] - overdue
+		property_data["TargetValue"] = property_data["ReceivedValue"] + velocity * clampf(age, 0.0, max_extrapolation_time)
 
 func _refresh_property_lookup() -> void:
 	if node == null: return

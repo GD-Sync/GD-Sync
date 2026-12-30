@@ -1,0 +1,41 @@
+[gd_scene load_steps=2 format=3 uid="uid://dq0o813njk6ye"]
+
+[ext_resource type="Script" path="res://GD-SyncTemplates/LobbyRoom/lobby_room_label.gd" id="1_j28vg"]
+
+[node name="LobbyRoomLabel" type="HBoxContainer"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+size_flags_horizontal = 3
+script = ExtResource("1_j28vg")
+
+[node name="Username" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Username"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="Status" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Status"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="Buttons" type="HBoxContainer" parent="."]
+layout_mode = 2
+custom_minimum_size = Vector2(110, 40)
+alignment = 2
+
+[node name="KickButton" type="Button" parent="Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "KICK"
+
+[connection signal="pressed" from="Buttons/KickButton" to="." method="_on_kick_button_pressed"]

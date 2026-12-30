@@ -3,15 +3,19 @@ extends Node
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -88,39 +92,51 @@ func get_status_details() -> Dictionary:
 	return details.duplicate(true)
 
 
+func _accept(received_request_id: int) -> bool:
+	if received_request_id == request_id:
+		return true
+	if GDSync.party_is_active() and !GDSync.party_is_leader():
+		request_id = received_request_id
+		cancellation_pending = false
+		return true
+	return false
+
+
 func started(received_request_id: int) -> void:
-	if received_request_id != request_id or cancellation_pending:
+	if !_accept(received_request_id) or cancellation_pending:
 		return
 	active = true
 	GDSync.matchmaking_started.emit()
 
 
 func status_changed(received_request_id: int, new_status: int, new_details: Dictionary) -> void:
-	if received_request_id != request_id or cancellation_pending:
+	if !_accept(received_request_id) or cancellation_pending:
 		return
+	active = true
 	status = new_status
 	details = new_details.duplicate(true)
 	GDSync.matchmaking_status_changed.emit(status, details)
 
 
 func match_found(received_request_id: int, lobby_name: String) -> void:
-	if received_request_id != request_id or cancellation_pending or !active:
+	if !_accept(received_request_id) or cancellation_pending or !active:
 		return
 	status = ENUMS.MATCHMAKING_STATUS.JOINING
 	GDSync.matchmaking_match_found.emit(lobby_name)
-	if received_request_id == request_id and active:
-		GDSync.lobby_join(lobby_name)
+	if GDSync.party_is_active():
+		return
+	GDSync.lobby_join(lobby_name)
 
 
 func remote_match_found(received_request_id: int, lobby_name: String) -> void:
-	if received_request_id != request_id or cancellation_pending or !active:
+	if !_accept(received_request_id) or cancellation_pending or !active:
 		return
 	status = ENUMS.MATCHMAKING_STATUS.JOINING
 	GDSync.matchmaking_match_found.emit(lobby_name)
 
 
 func failed(received_request_id: int, error: int) -> void:
-	if received_request_id != request_id:
+	if !_accept(received_request_id):
 		return
 	cancellation_pending = false
 	reset()
@@ -128,7 +144,7 @@ func failed(received_request_id: int, error: int) -> void:
 
 
 func cancelled(received_request_id: int) -> void:
-	if received_request_id != request_id:
+	if !_accept(received_request_id):
 		return
 	cancellation_pending = false
 	reset()
@@ -146,6 +162,8 @@ func lobby_join_failed() -> void:
 
 
 func disconnected() -> void:
+	if active:
+		connection_controller.logger.write_error("Matchmaking stopped because the connection ended.")
 	cancellation_pending = false
 	reset()
 

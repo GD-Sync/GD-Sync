@@ -4,15 +4,19 @@ class_name MultiplayerClient
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -191,7 +195,8 @@ signal change_scene_success(scene_path : String)
 ## [br][b]scene_path -[/b] The path of the scene.
 signal change_scene_failed(scene_path : String)
 
-## Emitted when the player tries to join a friend on Steam.
+## Emitted when the player tries to join a friend on Steam. The friend can be anyone in the lobby.
+## If Steam started the game to join a friend, it is emitted once the game is connected to GD-Sync.
 ## [br]
 ## [br][b]lobby_name -[/b] The name of lobby the player is trying to join.
 ## [br][b]has_password -[/b] If the lobby has a password or not.
@@ -206,6 +211,64 @@ signal account_logged_in(username : String)
 ## Emitted when the local player logs out of their GD-Sync account.
 ## See [method account_logout].
 signal account_logged_out()
+
+## Emitted when the same account logs in from another device or session while this
+## session is logged in. Can be turned off in the dashboard settings.
+signal account_logged_in_elsewhere()
+
+## Emitted when a friend sends the logged-in account a friend request.
+## See [method account_accept_friend_request] and [method account_remove_friend].
+## [br]
+## [br][b]from_username -[/b] The username of the player that sent the request.
+signal account_friend_request_received(from_username : String)
+
+## Emitted when a player accepts the friend request of the logged-in account.
+## [br]
+## [br][b]from_username -[/b] The username of the new friend.
+signal account_friend_request_accepted(from_username : String)
+
+## Emitted when a friend invites the logged-in account to their lobby while it is online.
+## Invitations received while offline can be retrieved using [method account_get_lobby_invitations].
+## [br]
+## [br][b]from_username -[/b] The username of the friend that sent the invitation.
+## [br][b]lobby_name -[/b] The name of the lobby. See [method lobby_join].
+## [br][b]password -[/b] The password of the lobby, empty if it has none.
+signal account_lobby_invite_received(from_username : String, lobby_name : String, password : String)
+
+## Emitted when a friend invites the logged-in account to their party while it is online.
+## Invitations received while offline can be retrieved using [method account_get_party_invitations].
+## [br]
+## [br][b]from_username -[/b] The username of the friend that sent the invitation.
+## [br][b]party_code -[/b] The code of the party. See [method party_join].
+signal account_party_invite_received(from_username : String, party_code : String)
+
+## Emitted when the server rejected a custom statistic.
+## [br]
+## [br][b]statistic -[/b] The name of the statistic.
+## [br][b]error -[/b] The reason, see [constant ENUMS.STATISTIC_ERROR].
+signal statistic_rejected(statistic : String, error : int)
+
+## Emitted when the local player joined or created a party.
+## [br]
+## [br][b]code -[/b] The party code other players can use to join.
+signal party_joined(code : String)
+
+## Emitted when joining or creating a party failed.
+## [br]
+## [br][b]code -[/b] The party code that was used, if any.
+## [br][b]error -[/b] The reason, see [constant ENUMS.PARTY_ERROR].
+signal party_join_failed(code : String, error : int)
+
+## Emitted whenever the party changes: members, leader, data or settings.
+## [br]
+## [br][b]party -[/b] The full party state, see [method party_get].
+signal party_updated(party : Dictionary)
+
+## Emitted when the local player is no longer in a party.
+## [br]
+## [br][b]reason -[/b] See [constant ENUMS.PARTY_LEAVE_REASON].
+signal party_left(reason : int)
+
 
 
 
@@ -228,6 +291,8 @@ var _steam
 var _logger
 var _matchmaking_controller
 var _server_switch_controller
+var _party_controller
+var _statistics_controller
 
 func _init():
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -268,6 +333,12 @@ func _init():
 	_server_switch_controller = preload("res://addons/GD-Sync/Scripts/ServerSwitchController.gd").new()
 	_server_switch_controller.GDSync = self
 
+	_party_controller = preload("res://addons/GD-Sync/Scripts/PartyController.gd").new()
+	_party_controller.GDSync = self
+
+	_statistics_controller = preload("res://addons/GD-Sync/Scripts/StatisticsController.gd").new()
+	_statistics_controller.GDSync = self
+
 func _ready():
 	add_child(_request_processor)
 	add_child(_connection_controller)
@@ -281,6 +352,8 @@ func _ready():
 	add_child(_logger)
 	add_child(_matchmaking_controller)
 	add_child(_server_switch_controller)
+	add_child(_party_controller)
+	add_child(_statistics_controller)
 
 
 
@@ -987,23 +1060,25 @@ func disconnect_gdsync_owner_changed(node : Node, callable : Callable) -> void:
 # -----------------------------------------------------------------------------
 #region Lobby Functions
 
-## Attempts to retrieve all publicly visible lobbies from the server.
-## Will emit the signal [signal lobbies_received] once the server has collected all lobbies
+## Attempts to retrieve publicly visible lobbies from the server.
+## Will emit the signal [signal lobbies_received] once the server has collected the lobbies.
+## [br]
+## [br][b]tags -[/b] Optional. When set, a lobby is included only if it has every listed tag with the same value. An empty dictionary returns every public lobby.
 ## [br][br][codeblock]
 ## func _ready() -> void:
 ##     GDSync.lobbies_received.connect(_on_lobbies_received)
-##     GDSync.get_public_lobbies()
+##     GDSync.get_public_lobbies({"Mode": "Deathmatch"})
 ##
 ## func _on_lobbies_received(lobbies: Array) -> void:
 ##     for lobby in lobbies:
 ##         print(lobby["Name"], " ", lobby["PlayerCount"], "/", lobby["PlayerLimit"])
 ## [/codeblock]
-func get_public_lobbies() -> void:
+func get_public_lobbies(tags : Dictionary = {}) -> void:
 	if !_connection_controller.valid_connection(): return
 	if _connection_controller.is_local():
-		_local_server.get_public_lobbies()
+		_local_server.get_public_lobbies(tags)
 	else:
-		_request_processor.get_public_lobbies()
+		_request_processor.get_public_lobbies(tags)
 
 ## Attempts to retrieve a publicly visible lobby from the server.
 ## Will emit the signal [signal lobby_received] once the server has collected the lobby information
@@ -1092,6 +1167,7 @@ func lobby_open() -> void:
 func lobby_set_visibility(public : bool) -> void:
 	if !_connection_controller.valid_connection(): return
 	_request_processor.create_lobby_visiblity_request(public)
+	_session_controller.set_lobby_visibility(public)
 
 ## Changes the name of the current lobby. Only works for the host of the lobby. If successful [signal lobby_name_changed] is emitted.
 ## If it fails [signal lobby_name_change_failed] is emitted. Changing the lobby name shares a 3 second cooldown with [method lobby_create].
@@ -1106,6 +1182,8 @@ func lobby_change_name(name : String) -> void:
 func lobby_change_password(password : String) -> void:
 	if !_connection_controller.valid_connection(): return
 	_request_processor.create_change_lobby_password_request(password)
+	_session_controller.set_lobby_password(password)
+	_data_controller.set_friend_status()
 
 ## Leaves the lobby you are currently in. This does not emit any signals.
 func lobby_leave() -> void:
@@ -1122,12 +1200,22 @@ func lobby_leave() -> void:
 	_steam.leave_steam_lobby()
 
 ## Kicks a client from the current lobby. Only works for the host of the lobby.
+## The client can join this lobby again. Use [method lobby_ban_client] to keep them out.
 ## [br]
 ## [br][b]client_id -[/b] The ID of the client you want to kick.
 ## [br][b]reason -[/b] An optional message explaining why the client was kicked.
 func lobby_kick_client(client_id : int, reason : String = "") -> void:
 	if !_connection_controller.valid_connection(): return
 	_request_processor.kick_player(client_id, reason)
+
+## Removes a client from the current lobby and refuses later joins for as long as this lobby exists.
+## Only works for the host. The ban ends when the lobby is closed.
+## [br]
+## [br][b]client_id -[/b] The ID of the client you want to ban.
+## [br][b]reason -[/b] An optional message explaining why the client was banned.
+func lobby_ban_client(client_id : int, reason : String = "") -> void:
+	if !_connection_controller.valid_connection(): return
+	_request_processor.ban_player(client_id, reason)
 
 ## Returns the client IDs of all clients in the current lobby.
 func lobby_get_all_clients() -> Array:
@@ -1284,6 +1372,104 @@ func matchmaking_get_status() -> int:
 ## such as the amount of queued players. Empty if no request is active.
 func matchmaking_get_status_details() -> Dictionary:
 	return _matchmaking_controller.get_status_details()
+
+#endregion
+# Party Functions -------------------------------------------------------------
+# *****************************************************************************
+# -----------------------------------------------------------------------------
+#region Party Functions
+
+## Creates a party and makes the local player its leader. Emits [signal party_joined]
+## with the party code on success or [signal party_join_failed] on failure.
+## [br]
+## [br]Lobbies and matches the leader joins are joined by the whole party. Other members get a
+## NOT_PARTY_LEADER error if they create or join a lobby or use matchmaking.
+## [br]
+## [br][b]max_size -[/b] The maximum amount of members. Must be at least 2 and within your plan's player limit.
+## [br][b]open -[/b] If true, anyone with the code can join. If false, only invited usernames can.
+## [br][b]data -[/b] Optional data shared with all members, see [method party_set_data].
+func party_create(max_size : int, open : bool = true, data : Dictionary = {}) -> void:
+	_party_controller.create(max_size, open, data)
+
+## Joins a party using its code. The plugin switches server automatically if the party
+## lives elsewhere. Emits [signal party_joined] or [signal party_join_failed].
+func party_join(code : String) -> void:
+	_party_controller.join(code)
+
+## Leaves the current party.
+func party_leave() -> void:
+	_party_controller.leave()
+
+## Removes a member from the party. Only works for the party leader.
+func party_kick(client_id : int) -> void:
+	_party_controller.kick(client_id)
+
+## Hands leadership to another member. Only works for the party leader.
+func party_set_leader(client_id : int) -> void:
+	_party_controller.set_leader(client_id)
+
+## Invites a player to the party. The username is allowed into the party even when it is
+## closed, and when logged in to an account the friend receives [signal account_party_invite_received].
+## Friends that are offline can retrieve it using [method account_get_party_invitations].
+func party_invite(username : String) -> void:
+	_party_controller.invite(username)
+
+## Opens or closes the party for players that have the code. Only works for the party leader.
+func party_set_open(open : bool) -> void:
+	_party_controller.set_open(open)
+
+## Sets a shared party value. Only works for the party leader. Set [param value] to null to erase it.
+func party_set_data(key : String, value) -> void:
+	_party_controller.set_data(key, value)
+
+## Returns a shared party value.
+func party_get_data(key : String, default = null):
+	return _party_controller.data.get(key, default)
+
+## Returns true if the local player is in a party.
+func party_is_active() -> bool:
+	return _party_controller.is_active()
+
+## Returns true if the local player leads the current party.
+func party_is_leader() -> bool:
+	return _party_controller.is_leader()
+
+## Returns the code of the current party, or an empty string.
+func party_get_code() -> String:
+	return _party_controller.code
+
+## Returns the client ID of the party leader, or -1.
+func party_get_leader() -> int:
+	return _party_controller.leader
+
+## Returns the client IDs of every party member, including the local player.
+func party_get_members() -> Array:
+	return _party_controller.get_member_ids()
+
+## Returns the full party state: Code, Leader, Members, MaxSize, Open and Data.
+func party_get() -> Dictionary:
+	return _party_controller.to_dictionary()
+
+#endregion
+# Statistics Functions --------------------------------------------------------
+# *****************************************************************************
+# -----------------------------------------------------------------------------
+#region Statistics Functions
+
+## Records a sample for a custom statistic. Statistics are aggregated per day and
+## shown in the GD-Sync dashboard with their count, total, minimum, maximum and average.
+## Available on the Core plan and above; the amount of distinct statistics depends on your plan.
+## Samples are batched and sent every few seconds.
+## [br]
+## [br][b]statistic -[/b] The name, up to 32 characters: letters, digits, "_", "." and "-".
+## [br][b]value -[/b] The sampled value.
+## [br][b]bucket -[/b] Optional label to split the statistic by, such as a level or character name.
+func statistic_record(statistic : String, value : float, bucket : String = "") -> void:
+	_statistics_controller.record(statistic, value, bucket)
+
+## Sends any pending statistics immediately instead of waiting for the next batch.
+func statistic_flush() -> void:
+	_statistics_controller.flush()
 
 #endregion
 # Player Functions ------------------------------------------------------------
@@ -1556,6 +1742,7 @@ func account_remove_friend(friend : String) -> int:
 ## Gets the friend status between you and another account. Information besides the FriendStatus is only
 ## available if the friend request is accepted.
 ## If the lobby name is not empty, the player is in a lobby.
+## [br]"Online" is true if the friend is in the game and logged in. After a crash this can take about 6 minutes to update.
 ## [br][br]Returns a [Dictionary] with the format seen below
 ## and the [constant ENUMS.ACCOUNT_GET_FRIEND_STATUS_RESPONSE_CODE] response code.
 ## [br]
@@ -1565,6 +1752,7 @@ func account_remove_friend(friend : String) -> int:
 ##    "Code" : 0,
 ##    "Result" : {
 ##       "FriendStatus" : 2,
+##       "Online" : true,
 ##       "Lobby" : {
 ##          "Name" : "Epic Lobby",
 ##          "HasPassword" : false
@@ -1578,6 +1766,7 @@ func account_get_friend_status(friend : String) -> Dictionary:
 ## Returns an array of all friends with their status. Information besides the FriendStatus is only
 ## available if the friend request is accepted.
 ## If the lobby name is not empty, the player is in a lobby.
+## [br]"Online" is true if the friend is in the game and logged in. After a crash this can take about 6 minutes to update.
 ## [br][br]Returns a [Dictionary] with the format seen below
 ## and the [constant ENUMS.ACCOUNT_GET_FRIENDS_RESPONSE_CODE] response code.
 ## [codeblock]
@@ -1588,6 +1777,7 @@ func account_get_friend_status(friend : String) -> Dictionary:
 ##          {
 ##             "Username" : "Epic Username",
 ##             "FriendStatus" : 2,
+##             "Online" : true,
 ##             "Lobby" : {
 ##                "Name" : "Epic Lobby",
 ##                "HasPassword" : true
@@ -1596,6 +1786,7 @@ func account_get_friend_status(friend : String) -> Dictionary:
 ##          {
 ##             "Username" : "Cool Username",
 ##             "FriendStatus" : 2,
+##             "Online" : false,
 ##             "Lobby" : {
 ##                "Name" : "",
 ##                "HasPassword" : false
@@ -1642,6 +1833,23 @@ func account_invite_friend_to_lobby(friend : String) -> int:
 func account_get_lobby_invitations() -> Dictionary:
 	if _connection_controller.is_local_check(): return {"Code" : 1}
 	return await _data_controller.get_lobby_invitations()
+
+## Returns all pending party invitations for the currently logged-in account.
+## [br][br]Returns a [Dictionary] with the format seen below
+## and the [constant ENUMS.ACCOUNT_GET_PARTY_INVITATIONS_RESPONSE_CODE] response code.
+## [codeblock]
+## {
+##    "Code" : 0,
+##    "Result" : [
+##       {
+##          "Username" : "Epic Username",
+##          "PartyCode" : "K7QX2M"
+##       }
+##    ]
+## }[/codeblock]
+func account_get_party_invitations() -> Dictionary:
+	if _connection_controller.is_local_check(): return {"Code" : 1}
+	return await _data_controller.get_party_invitations()
 
 ## Store a dictionary/document of data on the currently logged-in account using GD-Sync cloud storage. The document
 ## will be stored on the specified location. If the collections specified in the path don't already
@@ -1919,5 +2127,16 @@ func steam_unlink_account() -> int:
 ## }[/codeblock]
 func steam_login(valid_time : float = 86400) -> Dictionary:
 	return await _steam.steam_login(valid_time)
+
+## Creates a GD-Sync account from the player's Steam identity, without an email or
+## password, and logs in. The account can only log in through [method steam_login].
+## [br][br]Returns a dictionary with "Code" ([constant ENUMS.ACCOUNT_CREATE_WITH_STEAM_RESPONSE_CODE])
+## and, on success, "Username".
+## [br]
+## [br][b]username -[/b] The username for the new account. Uses the Steam persona name if empty.
+## [br][b]valid_time -[/b] How long the login session stays valid, in seconds.
+func account_create_with_steam(username : String = "", valid_time : float = 86400) -> Dictionary:
+	if _connection_controller.is_local_check(): return {"Code" : 1}
+	return await _steam.create_steam_account(username, valid_time)
 
 #endregion

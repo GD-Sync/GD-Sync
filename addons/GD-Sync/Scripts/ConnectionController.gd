@@ -3,15 +3,19 @@ extends Node
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -30,14 +34,15 @@ var https_controller
 var local_server
 var logger
 
-const API_VERSION : int = 6
-const PLUGIN_VERSION : String = "1.0.2"
+const API_VERSION : int = 7
+const PLUGIN_VERSION : String = "1.1"
 
 const KeyStore = preload("res://addons/GD-Sync/Scripts/KeyStore.gd")
 
 var _PUBLIC_KEY : String = ""
 var _PRIVATE_KEY : String = ""
 var UNIQUE_USERNAMES : bool = false
+var HOST_MIGRATION : bool = true
 var PROTECTED : bool = true
 
 var client : PacketPeer = ENetMultiplayerPeer.new()
@@ -49,11 +54,13 @@ var connection_i : int = 0
 var _connect_generation : int = 0
 var last_poll : float = 0.0
 var in_local_lobby : bool = false
-var attempt_tcp : bool = false
+var _disconnect_reason : String = ""
+var _disconnect_notified : bool = false
 var is_web_export : bool = false
 var web_hub_host : String = ""
 
 var server_ip : String = ""
+var tunnel_address : String = ""
 var reliable_encryptor : AESContext = AESContext.new()
 var reliable_decryptor : AESContext = AESContext.new()
 var unreliable_encryptor : AESContext = AESContext.new()
@@ -67,6 +74,7 @@ var _unreliable_throttle_ready : bool = false
 
 const _LB_TIMEOUT_MS : int = 10000
 const _LB_MAX_ATTEMPTS : int = 3
+const _UDP_PING_COUNT : int = 3
 const _UDP_PING_EARLY_MS : int = 400
 const _UDP_PING_CAP_MS : int = 600
 const _CONNECT_TIMEOUT_S : float = 4.0
@@ -76,6 +84,7 @@ var load_balancers : PackedStringArray = [
 	"lb1.gd-sync.com",
 	"lb2.gd-sync.com",
 ]
+
 
 var web_servers : PackedStringArray = [
 	"ws1.gd-sync.com",
@@ -101,6 +110,8 @@ func _ready() -> void:
 		PROTECTED = ProjectSettings.get_setting("GD-Sync/protectedMode")
 	if ProjectSettings.has_setting("GD-Sync/uniqueUsername"):
 		UNIQUE_USERNAMES = ProjectSettings.get_setting("GD-Sync/uniqueUsername")
+	if ProjectSettings.has_setting("GD-Sync/hostMigration"):
+		HOST_MIGRATION = ProjectSettings.get_setting("GD-Sync/hostMigration")
 	
 	logger.register_redacted_value(_PUBLIC_KEY)
 	logger.register_redacted_value(_PRIVATE_KEY)
@@ -110,6 +121,9 @@ func _ready() -> void:
 
 func is_active() -> bool:
 	return status >= ENUMS.CONNECTION_STATUS.CONNECTING
+
+func uses_web_hub() -> bool:
+	return is_web_export or client is WebSocketPeer
 
 func is_local() -> bool:
 	return status == ENUMS.CONNECTION_STATUS.LOCAL_CONNECTION
@@ -127,25 +141,46 @@ func valid_connection() -> bool:
 		return false
 	return true
 
-func reset_multiplayer(force_disconnect_signal : bool = false) -> void:
+func reset_multiplayer(force_disconnect_signal : bool = false, reason : String = "") -> void:
+	if reason != "":
+		_disconnect_reason = reason
 	var emit_disconnect : bool = force_disconnect_signal or (status > ENUMS.CONNECTION_STATUS.CONNECTED and status != ENUMS.CONNECTION_STATUS.LOCAL_CONNECTION)
 	_connect_generation += 1
 	
 	client.close()
+	if !is_web_export and client is WebSocketPeer:
+		client = ENetMultiplayerPeer.new()
 	local_server.reset_multiplayer()
 	_reset_session_crypto()
 	_unreliable_throttle_ready = false
 	
+	request_processor.set_gameplay_sync_allowed(false)
 	status = ENUMS.CONNECTION_STATUS.DISABLED
 	client_id = -1
 	host = -1
 	in_local_lobby = false
-	attempt_tcp = false
 	
-	if emit_disconnect: GDSync.disconnected.emit()
+	if emit_disconnect:
+		_emit_disconnected(_disconnect_reason if _disconnect_reason != "" else "Connection lost")
+	_disconnect_reason = ""
+	_disconnect_notified = false
 
-func reset_session_keep_socket() -> void:
+func notify_server_disconnect(reason : String) -> void:
+	if reason == "":
+		reason = "Disconnected"
+	_disconnect_reason = reason
+	_emit_disconnected(reason)
+
+func _emit_disconnected(reason : String) -> void:
+	if _disconnect_notified:
+		return
+	_disconnect_notified = true
+	logger.write_error("Disconnected. <"+reason+">")
+	GDSync.disconnected.emit()
+
+func reset_session_keep_socket(new_tunnel_address : String) -> void:
 	connection_i += 1
+	tunnel_address = new_tunnel_address
 	_reset_session_crypto()
 	client_id = -1
 	host = -1
@@ -203,12 +238,8 @@ func _start_native_connect(gen : int) -> void:
 	var ranked : Array = await _rank_game_servers(servers, gen)
 	if !_connect_is_current(gen):
 		return
-	if ranked.is_empty():
-		_fail_connect(gen, ENUMS.CONNECTION_FAILED.TIMEOUT, "No pings received from any server.")
-		return
 	
 	status = ENUMS.CONNECTION_STATUS.CONNECTING
-	var best : String = ranked[0]
 	for server in ranked:
 		if !_connect_is_current(gen):
 			return
@@ -219,13 +250,12 @@ func _start_native_connect(gen : int) -> void:
 	
 	if !_connect_is_current(gen):
 		return
-	logger.write_log("Attempting TCP connection.")
-	attempt_tcp = true
-	client.close()
-	client = WebSocketMultiplayerPeer.new()
-	if await _try_connect(best, gen, _CONNECT_TIMEOUT_S):
+	logger.write_log("No game server reachable over UDP, connecting through a web hub.")
+	status = ENUMS.CONNECTION_STATUS.PINGING_SERVERS
+	var hubs : Array = await _rank_web_servers(gen)
+	if !_connect_is_current(gen):
 		return
-	_fail_connect(gen, ENUMS.CONNECTION_FAILED.TIMEOUT, "Connection timeout, server did not respond.")
+	await _connect_to_web_hubs(hubs, gen)
 
 func _new_web_socket() -> WebSocketPeer:
 	var peer := WebSocketPeer.new()
@@ -259,8 +289,11 @@ func _start_web_connect(gen : int) -> void:
 			"Load balancer request failed, incorrect public key.")
 		return
 	
+	await _connect_to_web_hubs(ranked, gen)
+
+func _connect_to_web_hubs(hubs : Array, gen : int) -> void:
 	status = ENUMS.CONNECTION_STATUS.CONNECTING
-	for host in ranked:
+	for host in hubs:
 		if !_connect_is_current(gen):
 			return
 		client.close()
@@ -282,6 +315,11 @@ func _resolve_lb_for_web(gen : int, lb_state : Dictionary) -> void:
 
 func start_local_multiplayer() -> void:
 	logger.write_log("Starting local multiplayer.")
+	if is_web_export:
+		logger.write_error("Local multiplayer is not supported on web.")
+		push_error("Local multiplayer is not supported on web.")
+		GDSync.connection_failed.emit(ENUMS.CONNECTION_FAILED.WEB_LOCAL_UNSUPPORTED)
+		return
 	if status != ENUMS.CONNECTION_STATUS.DISABLED: return
 	reset_multiplayer()
 	status = ENUMS.CONNECTION_STATUS.LOCAL_CONNECTION
@@ -302,7 +340,7 @@ func start_local_multiplayer() -> void:
 
 func stop_multiplayer() -> void:
 	logger.write_log("Stopping multiplayer.")
-	reset_multiplayer(true)
+	reset_multiplayer(true, "Stopped")
 
 func leave_local_lobby_client() -> void:
 	in_local_lobby = false
@@ -342,24 +380,26 @@ func _fetch_game_servers_once(gen : int) -> Dictionary:
 	
 	logger.write_log("Requesting servers from load balancers.")
 	var winner : Dictionary = { "taken": false }
-	var finished : int = 0
+	var progress : Dictionary = { "finished": 0 }
 	var inflight : Array = []
 	
 	for address in lbs:
-		_query_load_balancer(str(address), gen, result, winner, inflight, func(): finished += 1)
+		_query_load_balancer(str(address), gen, result, winner, inflight, func(): progress.finished += 1)
 	
 	var waited_ms : int = 0
 	while waited_ms < _LB_TIMEOUT_MS:
 		if !_connect_is_current(gen):
 			break
-		if result.invalid_key or winner.taken:
+		if winner.taken:
 			break
-		if finished >= lbs.size():
+		if progress.finished >= lbs.size():
 			break
 		await get_tree().create_timer(0.05).timeout
 		waited_ms += 50
 	
 	_cancel_http_requests(inflight)
+	if winner.taken:
+		result.invalid_key = false
 	return result
 
 func _query_load_balancer(
@@ -399,16 +439,17 @@ func _query_load_balancer(
 	var response_code : int = completed[1]
 	logger.write_log("Load balancer completed. <"+address+"><"+str(response_code)+">")
 	if response_code == 401:
+		logger.write_error("Load balancer rejected the public key. <"+address+">")
 		if !winner.taken:
 			result.invalid_key = true
 		on_done.call()
 		return
 	if response_code != 200:
-		logger.write_error("Load balancer request failed. <"+str(response_code)+">")
+		logger.write_error("Load balancer request failed. <"+address+"><"+str(response_code)+"><result "+str(completed[0])+">")
 		on_done.call()
 		return
 	
-	var parsed : Variant = str_to_var(completed[3].get_string_from_ascii())
+	var parsed : Variant = str_to_var(completed[3].get_string_from_utf8())
 	if typeof(parsed) != TYPE_ARRAY or parsed.is_empty():
 		logger.write_error("Load balancer request did not return any servers. <"+address+">")
 		on_done.call()
@@ -438,7 +479,7 @@ func _rank_game_servers(servers : Array, gen : int) -> Array:
 	while waited_ms < _UDP_PING_CAP_MS:
 		if !_connect_is_current(gen):
 			return []
-		if _all_servers_replied(servers, replies):
+		if _all_pings_answered(servers, replies):
 			break
 		if waited_ms >= _UDP_PING_EARLY_MS and replies.size() > 0:
 			break
@@ -460,11 +501,9 @@ func _rank_game_servers(servers : Array, gen : int) -> Array:
 		logger.write_log("Game server ping. <"+str(entry.server)+"><"+str(entry.ping)+"ms>")
 	return hosts
 
-func _all_servers_replied(servers : Array, replies : Dictionary) -> bool:
-	if servers.is_empty():
-		return false
+func _all_pings_answered(servers : Array, replies : Dictionary) -> bool:
 	for server in servers:
-		if !replies.has(str(server)):
+		if !replies.has(str(server)) or replies[str(server)].count < _UDP_PING_COUNT:
 			return false
 	return true
 
@@ -473,25 +512,23 @@ func _ping_game_server(server : String, replies : Dictionary, gen : int) -> void
 	var peer : PacketPeerUDP = PacketPeerUDP.new()
 	peer.connect_to_host(server, 8081)
 	
-	var total : int = 0
-	var count : int = 0
+	var reply : Dictionary = { "total": 0, "count": 0 }
 	var sends : int = 0
 	var elapsed_ms : int = 0
-	while _connect_is_current(gen) and status == ENUMS.CONNECTION_STATUS.PINGING_SERVERS and elapsed_ms < _UDP_PING_CAP_MS:
-		if sends < 3 and elapsed_ms >= sends * 50:
+	while _connect_is_current(gen) and status == ENUMS.CONNECTION_STATUS.PINGING_SERVERS and elapsed_ms < _UDP_PING_CAP_MS and reply.count < _UDP_PING_COUNT:
+		if sends < _UDP_PING_COUNT and elapsed_ms >= sends * 50:
 			peer.put_var(Time.get_ticks_msec())
 			sends += 1
 		while peer.get_available_packet_count() > 0:
 			var sent_at : Variant = peer.get_var()
 			if typeof(sent_at) == TYPE_INT:
-				total += Time.get_ticks_msec() - int(sent_at)
-				count += 1
+				reply.total += Time.get_ticks_msec() - int(sent_at)
+				reply.count += 1
+				replies[server] = reply
 				logger.write_log("Ping received. <"+server+">")
 		await get_tree().create_timer(0.02).timeout
 		elapsed_ms += 20
 	peer.close()
-	if count > 0 and _connect_is_current(gen):
-		replies[server] = { "total": total, "count": count }
 
 func connect_to_server(server : String) -> void:
 	logger.write_log("Connecting to server. <"+server+">")
@@ -558,12 +595,10 @@ func _client_connect_lost() -> bool:
 	return false
 
 func _begin_client_connect(server : String) -> void:
+	tunnel_address = ""
 	if client is WebSocketPeer:
 		logger.write_log("Connecting using TCP.")
 		client.connect_to_url(server)
-	elif client is WebSocketMultiplayerPeer:
-		logger.write_log("Connecting using TCP multiplayer.")
-		client.create_client(server)
 	else:
 		logger.write_log("Connecting using UDP.")
 		client.create_client(server, 8080)
@@ -578,14 +613,14 @@ func connect_to_local_server(server : String, port : int) -> int:
 func _rank_web_servers(gen : int) -> Array:
 	logger.write_log("HTTPS pinging web servers. <"+str(web_servers)+">")
 	var server_pings : Dictionary = {}
-	var tasks_done : int = 0
+	var progress : Dictionary = { "finished": 0 }
 	var total : int = web_servers.size()
 	
 	for host in web_servers:
-		_ping_web_server(host, server_pings, gen, func(): tasks_done += 1)
+		_ping_web_server(host, server_pings, gen, func(): progress.finished += 1)
 	
 	var waited_ms : int = 0
-	while tasks_done < total and waited_ms < 4500:
+	while server_pings.is_empty() and progress.finished < total and waited_ms < 4500:
 		if !_connect_is_current(gen):
 			return []
 		await get_tree().create_timer(0.05).timeout
@@ -601,6 +636,9 @@ func _rank_web_servers(gen : int) -> Array:
 	for ping in pings:
 		ranked.append(server_pings[ping])
 		logger.write_log("Web server ping. <"+str(server_pings[ping])+"><"+str(ping)+"ms>")
+	for host in web_servers:
+		if !ranked.has(host):
+			ranked.append(host)
 	logger.write_log("Best web server selected. <"+str(ranked[0])+"><"+str(pings[0])+"ms>")
 	return ranked
 
@@ -621,8 +659,7 @@ func switch_server(server: String, use_websocket: bool = false) -> void:
 	logger.write_log("Switching server. <"+server+">")
 	status = ENUMS.CONNECTION_STATUS.LOBBY_SWITCH
 	reset_multiplayer()
-	attempt_tcp = false
-	if is_web_export:
+	if is_web_export or use_websocket:
 		client = _new_web_socket()
 		var hub := web_hub_host
 		if hub.is_empty():
@@ -632,11 +669,8 @@ func switch_server(server: String, use_websocket: bool = false) -> void:
 		logger.write_log("Reconnecting to web hub. <"+hub+">")
 		connect_to_server("wss://"+hub)
 		return
-	client = WebSocketMultiplayerPeer.new() if use_websocket else ENetMultiplayerPeer.new()
-	var destination := server
-	if use_websocket and !destination.begins_with("ws://") and !destination.begins_with("wss://"):
-		destination = "wss://"+destination
-	connect_to_server(destination)
+	client = ENetMultiplayerPeer.new()
+	connect_to_server(server)
 
 func set_artificial_latency(latency_ms : int) -> void:
 	artificial_latency_ms = maxi(latency_ms, 0)
@@ -667,6 +701,8 @@ func _configure_unreliable_throttle() -> void:
 	_unreliable_throttle_ready = true
 
 func _send_multiplayer_packet(bytes : PackedByteArray, transfer_mode : int, transfer_channel : int) -> void:
+	if bytes.is_empty():
+		return
 	await _await_artificial_latency()
 	if !(client is MultiplayerPeer) or client.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
 		return
@@ -675,6 +711,8 @@ func _send_multiplayer_packet(bytes : PackedByteArray, transfer_mode : int, tran
 	client.put_packet(bytes)
 
 func _send_websocket_packet(bytes : PackedByteArray) -> void:
+	if bytes.is_empty():
+		return
 	await _await_artificial_latency()
 	if !(client is WebSocketPeer) or client.get_ready_state() != WebSocketPeer.STATE_OPEN:
 		return
@@ -685,7 +723,7 @@ func _process(delta) -> void:
 		var current_time : float = Time.get_unix_time_from_system()
 		if current_time - last_poll >= 10:
 			logger.write_error("Client did not poll for over 10 seconds, disconnect.")
-			reset_multiplayer()
+			reset_multiplayer(false, "Stopped polling")
 		last_poll = current_time
 	
 	if client is MultiplayerPeer:
@@ -693,15 +731,15 @@ func _process(delta) -> void:
 			MultiplayerPeer.CONNECTION_DISCONNECTED:
 				if is_local():
 					if in_local_lobby:
-						logger.write_log("Local lobby connection lost, leaving lobby.")
+						logger.write_error("Local lobby connection lost, leaving lobby.")
 						in_local_lobby = false
-						GDSync.kicked.emit("")
+						GDSync.kicked.emit("Connection lost")
 						GDSync.lobby_leave.call_deferred()
 				elif status >= ENUMS.CONNECTION_STATUS.CONNECTED:
 					logger.write_error("MultiplayerPeer lost its connection.")
 					if GDSync._server_switch_controller.transport_failed():
 						return
-					reset_multiplayer()
+					reset_multiplayer(false, "Connection lost")
 			MultiplayerPeer.CONNECTION_CONNECTING:
 				client.poll()
 			MultiplayerPeer.CONNECTION_CONNECTED:
@@ -749,7 +787,7 @@ func _process(delta) -> void:
 						GDSync._server_switch_controller.transport_failed()
 					elif status >= ENUMS.CONNECTION_STATUS.CONNECTED:
 						logger.write_error("WebSocketPeer lost its connection.")
-						reset_multiplayer()
+						reset_multiplayer(false, "Connection lost")
 			WebSocketPeer.STATE_CLOSING:
 				client.poll()
 			WebSocketPeer.STATE_CONNECTING:

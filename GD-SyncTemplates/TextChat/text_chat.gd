@@ -19,9 +19,9 @@ signal typing_stopped
 @export var message_display_count : int = 10
 ##The maximum length in characters of a message
 @export var max_message_length : int = 100
-##Makes the chat to automatically display usernames. Use GDSync.set_username() to set usernames.
+##Makes the chat to automatically display usernames. Use GDSync.player_set_username() to set usernames.
 @export var show_usernames : bool = true
-##Automatically assigns colors to the usernames in chat. Use GDSync.set_player_data("Color", color) to set colors.
+##Automatically assigns colors to the usernames in chat. Use GDSync.player_set_data("Color", color) to set colors.
 @export var show_client_colors : bool = true
 ##Adds a number in front of messages, showing which channel it came from.
 @export var show_channel_id : bool = false
@@ -34,6 +34,7 @@ static var last_lobby : String = ""
 var _current_typing_channel : int
 var _listening_channels : Array = []
 var _typing : bool = false
+var _open_action_held : bool = false
 
 var _template_message : Node
 
@@ -107,7 +108,7 @@ func _on_text_changed():
 
 func _send_message():
 	var text = %TextEdit.text
-	if text.length() == 0: return
+	if text.strip_edges().is_empty(): return
 	
 #	Add the message to your own chat
 	_receive_message(text, _current_typing_channel, GDSync.get_client_id())
@@ -137,14 +138,15 @@ func _receive_message(text : String, channel : int, from : int, from_save : bool
 	#	Show the message in chat
 	var message : String = ""
 	
-	if show_channel_id: message += "["+str(channel)+"]"
+	if show_channel_id: message += "[lb]"+str(channel)+"]"
 	if show_usernames:
+		var username : String = _plain_text(str(GDSync.player_get_data(from, "Username", "Unkown")))
 		if show_client_colors:
-			message += "[[color="+GDSync.player_get_data(from, "Color", Color.WHITE).to_html(false)+"]"+GDSync.player_get_data(from, "Username", "Unkown")+"[/color]]"
+			message += "[lb][color="+GDSync.player_get_data(from, "Color", Color.WHITE).to_html(false)+"]"+username+"[/color]]"
 		else:
-			message += "["+GDSync.player_get_data(from, "Username", "Unkown")+"]"
+			message += "[lb]"+username+"]"
 	if show_channel_id || show_usernames: message += " "
-	message += text
+	message += _plain_text(text)
 	
 	var message_node : Node = _template_message.duplicate()
 	message_node.text = message
@@ -159,14 +161,35 @@ func _receive_message(text : String, channel : int, from : int, from_save : bool
 	await get_tree().process_frame
 	%ScrollContainer.ensure_control_visible.call_deferred(message_node)
 
+#Shows BBCode as normal text
+func _plain_text(text : String) -> String:
+	return text.replace("[", "[lb]")
+
 func _input(event):
-	if event.is_action_pressed(open_action_name):
-		if _typing:
-			_send_message()
-		else:
+	if !_typing:
+		if event.is_action_pressed(open_action_name):
 			get_viewport().set_input_as_handled()
+			_open_action_held = true
 			start_typing()
+		return
 	
-	if event.is_action_pressed(cancel_action_name):
-		if _typing: get_viewport().set_input_as_handled()
+	if event.is_action_released(open_action_name):
+		_open_action_held = false
+	
+#	Ignore the open key while it is held
+	if _open_action_held and event.is_echo() and event.is_action(open_action_name):
+		get_viewport().set_input_as_handled()
+		return
+	
+	var is_enter : bool = event is InputEventKey and event.keycode in [KEY_ENTER, KEY_KP_ENTER]
+	var types_character : bool = event is InputEventKey and event.unicode >= 32
+	
+	if event.is_action_pressed(cancel_action_name) and !types_character:
+		get_viewport().set_input_as_handled()
 		stop_typing()
+	elif is_enter and event.is_pressed():
+		get_viewport().set_input_as_handled()
+		if !event.is_echo(): _send_message()
+	elif event.is_action_pressed(open_action_name) and !types_character:
+		get_viewport().set_input_as_handled()
+		_send_message()

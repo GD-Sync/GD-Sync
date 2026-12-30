@@ -3,15 +3,19 @@ extends Node
 # Copyright (c) 2023-present GD-Sync.
 # All rights reserved.
 #
-# Redistribution and use in source form, with or without modification,
+# Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
 #
 # 1. Redistributions of source code must retain the above copyright notice,
 #    this list of conditions and the following disclaimer.
 #
-# 2. Neither the name of GD-Sync nor the names of its contributors may be used
-#    to endorse or promote products derived from this software without specific
-#    prior written permission.
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its contributors may
+#    be used to endorse or promote products derived from this software without
+#    specific prior written permission.
 #
 # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 # EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -25,6 +29,9 @@ extends Node
 # SUCH DAMAGE.
 
 const DEFAULT_CELL_SIZE : float = 128.0
+const REST_TIME : float = 0.3
+const HOST_CHANGE_REPEAT_TIME : float = 1.0
+const PROVISIONAL_TIME : float = 3.0
 
 var GDSync
 
@@ -34,6 +41,9 @@ var _object_grid : Dictionary = {}
 var _viewer_memberships : Dictionary = {}
 var _recipient_cache : Dictionary = {}
 var _ambiguous_object_branches : Dictionary = {}
+var _provisional_recipients : Dictionary = {}
+var _provisional_token : int = 0
+var _lobby_name : String = ""
 
 func _ready() -> void:
 	name = "InterestManager"
@@ -54,6 +64,11 @@ func clear() -> void:
 	_viewer_memberships.clear()
 	_recipient_cache.clear()
 	_ambiguous_object_branches.clear()
+	_provisional_recipients.clear()
+	_provisional_token += 1
+
+func can_report() -> bool:
+	return GDSync.lobby_get_name() != "" and GDSync.get_host() >= 0
 
 func call_function(callable : Callable, parameters : Array, reliable : bool) -> void:
 	var object : Object = callable.get_object()
@@ -97,18 +112,32 @@ func get_interest_object(context : Node) -> Node:
 
 func apply_cached_recipients(interest_object : Node) -> void:
 	var object_path := str(interest_object.get_path())
-	if _recipient_cache.has(object_path):
-		interest_object._set_gdsync_interest_object_recipients(_recipient_cache[object_path])
+	if _recipient_cache.has(object_path) or _provisional_recipients.has(object_path):
+		interest_object._set_gdsync_interest_object_recipients(
+			_recipient_cache.get(object_path, []),
+			_provisional_recipients.get(object_path, [])
+		)
 
 func report_viewer(
 		viewer_path : String,
 		client_id : int,
 		position : Vector3,
 		dimension : int,
-		layers : int
+		layers : int,
+		reliable : bool = false
 	) -> void:
 	if GDSync.is_host():
 		_receive_viewer_update(viewer_path, client_id, position, dimension, layers)
+	elif reliable:
+		GDSync.call_func_on(
+			GDSync.get_host(),
+			_receive_viewer_update,
+			viewer_path,
+			client_id,
+			position,
+			dimension,
+			layers
+		)
 	else:
 		GDSync.call_func_on_unreliable(
 			GDSync.get_host(),
@@ -211,7 +240,7 @@ func _receive_object_update(
 		layers : int,
 		host_receives_state : bool
 	) -> void:
-	if !GDSync.is_host():
+	if !GDSync.is_host() or authority_id < 0:
 		return
 	
 	if _objects.has(object_path):
@@ -243,16 +272,7 @@ func _remove_object(object_path : String, authority_id : int) -> void:
 	
 	var previous : Array = _objects[object_path]["recipients"]
 	if !previous.is_empty():
-		_apply_object_recipient_delta_remote(object_path, [], previous)
-		for client_id in GDSync.lobby_get_all_clients():
-			if client_id != GDSync.get_client_id():
-				GDSync.call_func_on(
-					client_id,
-					_apply_object_recipient_delta_remote,
-					object_path,
-					[],
-					previous
-				)
+		_publish_recipient_delta(object_path, [], previous)
 	_remove_object_from_grid(object_path)
 	_objects.erase(object_path)
 	for memberships in _viewer_memberships.values():
@@ -335,43 +355,42 @@ func _refresh_object_recipients(object_path : String) -> void:
 			exited.append(client_id)
 	interest_object["recipients"] = recipient_list
 	
+	_publish_recipient_delta(object_path, entered, exited)
+
+func _publish_recipient_delta(object_path : String, entered : Array, exited : Array) -> void:
 	_apply_object_recipient_delta_remote(object_path, entered, exited)
-	for client_id in GDSync.lobby_get_all_clients():
-		if client_id != GDSync.get_client_id():
-			GDSync.call_func_on(
-				client_id,
-				_apply_object_recipient_delta_remote,
-				object_path,
-				entered,
-				exited
-			)
+	if GDSync.lobby_get_all_clients().size() > 1:
+		GDSync.call_func(_apply_object_recipient_delta_remote, object_path, entered, exited)
 
 func _set_object_recipients_remote(object_path : String, recipients : Array) -> void:
 	var updated : Array[int] = []
 	for client_id in recipients:
 		updated.append(int(client_id))
 	_recipient_cache[object_path] = updated
-	var interest_object := get_node_or_null(object_path)
-	if (
-		interest_object != null
-		and interest_object.has_method("_set_gdsync_interest_object_recipients")
-	):
-		interest_object._set_gdsync_interest_object_recipients(updated)
+	_apply_recipients(object_path)
 
 func _apply_object_recipient_delta_remote(object_path : String, entered : Array, exited : Array) -> void:
 	var updated : Array = _recipient_cache.get(object_path, []).duplicate()
 	for client_id in exited:
 		updated.erase(int(client_id))
+		if _provisional_recipients.has(object_path):
+			_provisional_recipients[object_path].erase(int(client_id))
 	for client_id in entered:
 		if !updated.has(int(client_id)):
 			updated.append(int(client_id))
 	_recipient_cache[object_path] = updated
+	_apply_recipients(object_path)
+
+func _apply_recipients(object_path : String) -> void:
 	var interest_object := get_node_or_null(object_path)
 	if (
 		interest_object != null
 		and interest_object.has_method("_set_gdsync_interest_object_recipients")
 	):
-		interest_object._set_gdsync_interest_object_recipients(updated)
+		interest_object._set_gdsync_interest_object_recipients(
+			_recipient_cache.get(object_path, []),
+			_provisional_recipients.get(object_path, [])
+		)
 
 func _add_object_to_grid(object_path : String) -> void:
 	var interest_object : Dictionary = _objects[object_path]
@@ -447,6 +466,11 @@ func _distance_squared(a : Vector3, b : Vector3, dimension : int) -> float:
 	return a.distance_squared_to(b)
 
 func _client_left(client_id : int) -> void:
+	for object_path in _provisional_recipients:
+		if _provisional_recipients[object_path].has(client_id):
+			_provisional_recipients[object_path].erase(client_id)
+			_apply_recipients(object_path)
+	
 	if !GDSync.is_host():
 		return
 	for viewer_key in _viewers.keys():
@@ -467,6 +491,28 @@ func _client_joined(client_id : int) -> void:
 		)
 
 func _host_changed(is_host : bool, _new_host_id : int) -> void:
+	var provisional : Dictionary = _get_present_recipients() if _lobby_name == GDSync.lobby_get_name() else {}
+	_lobby_name = GDSync.lobby_get_name()
 	clear()
+	_provisional_recipients = provisional
 	if is_host:
 		get_tree().call_group("_gdsync_interest", "_force_interest_report")
+	
+	var token : int = _provisional_token
+	await get_tree().create_timer(PROVISIONAL_TIME).timeout
+	if token != _provisional_token:
+		return
+	_provisional_recipients = {}
+	for object_path in provisional:
+		_apply_recipients(object_path)
+
+func _get_present_recipients() -> Dictionary:
+	var clients : Array = GDSync.lobby_get_all_clients()
+	var present : Dictionary = {}
+	for source in [_recipient_cache, _provisional_recipients]:
+		for object_path in source:
+			var recipients : Array = present.get_or_add(object_path, [])
+			for client_id in source[object_path]:
+				if clients.has(client_id) and !recipients.has(client_id):
+					recipients.append(client_id)
+	return present

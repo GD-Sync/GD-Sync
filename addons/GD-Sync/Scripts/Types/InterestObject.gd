@@ -6,15 +6,19 @@ class_name InterestObject
 # Copyright (c) 2023-present GD-Sync.
 # All rights reserved.
 #
-# Redistribution and use in source form, with or without modification,
+# Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
 #
 # 1. Redistributions of source code must retain the above copyright notice,
 #    this list of conditions and the following disclaimer.
 #
-# 2. Neither the name of GD-Sync nor the names of its contributors may be used
-#    to endorse or promote products derived from this software without specific
-#    prior written permission.
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its contributors may
+#    be used to endorse or promote products derived from this software without
+#    specific prior written permission.
 #
 # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 # EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -77,6 +81,7 @@ signal client_exited(client_id : int)
 ## How many times per second this object rechecks its position to update who is in range.
 ## [br][br]Higher values keep the list of nearby players more up to date as the object moves,
 ## at a small bandwidth cost. This is ignored when [member is_static] is enabled.
+## Movement of less than a tenth of [member exit_margin] is only sent once the object comes to rest.
 @export_range(1.0, 30.0, 1.0, "or_greater") var update_rate : float = 5.0
 ## Keeps the host receiving this object's state even when the host is out of range.
 ## [br][br]Enable this when the host runs authoritative logic such as physics, validation, or
@@ -111,6 +116,10 @@ var show_parent_delay : float = 0.1 :
 
 var GDSync
 var _recipients : Array[int] = []
+var _announced : Array[int] = []
+var _uninterrupted : Array[int] = []
+var _checked_position : Vector3 = Vector3.INF
+var _rest_time : float = 0.0
 var _cooldown : float = 0.0
 var _force_report : bool = true
 var _last_position : Vector3 = Vector3.INF
@@ -118,6 +127,9 @@ var _last_authority : int = -1
 var _last_settings_hash : int = 0
 var _hid_parent : bool = false
 var _show_parent_token : int = 0
+
+const _INTEREST = preload("res://addons/GD-Sync/Scripts/InterestManager.gd")
+const _MOVEMENT_TOLERANCE : float = 0.1
 
 
 func _ready() -> void:
@@ -140,6 +152,7 @@ func _exit_tree() -> void:
 		return
 	_cancel_scheduled_show()
 	_show_parent_now()
+	_force_interest_report()
 	if GDSync == null or _last_authority < 0:
 		return
 	GDSync._interest_manager.unregister_object(str(get_path()), _last_authority)
@@ -157,12 +170,18 @@ func _process(delta : float) -> void:
 			GDSync._interest_manager.unregister_object(str(get_path()), _last_authority)
 		_last_authority = -1
 		_recipients.clear()
+		_announced.clear()
+		_uninterrupted.clear()
 		_update_parent_visibility()
 		return
 	if authority_id != GDSync.get_client_id():
 		return
+	if !GDSync._interest_manager.can_report():
+		_force_interest_report()
+		return
 	
 	_cooldown -= delta
+	_rest_time += delta
 	if !_force_report and _cooldown > 0.0:
 		return
 	_cooldown = 1.0 / maxf(update_rate, 1.0)
@@ -181,9 +200,15 @@ func _process(delta : float) -> void:
 		interest_layers,
 		host_receives_state,
 	])
+	if !current_position.is_equal_approx(_checked_position):
+		_checked_position = current_position
+		_rest_time = 0.0
+	var moved : bool = !current_position.is_equal_approx(_last_position)
+	if moved and _rest_time < _INTEREST.REST_TIME:
+		moved = current_position.distance_to(_last_position) > exit_margin * _MOVEMENT_TOLERANCE
 	if (
 		!_force_report
-		and current_position.is_equal_approx(_last_position)
+		and !moved
 		and authority_id == _last_authority
 		and settings_hash == _last_settings_hash
 	):
@@ -213,24 +238,36 @@ func _get_gdsync_interest_object_recipients() -> Array[int]:
 	return _recipients
 
 
-func _set_gdsync_interest_object_recipients(recipients : Array) -> void:
+func _set_gdsync_interest_object_recipients(recipients : Array, provisional : Array = []) -> void:
 	var updated : Array[int] = []
+	var entered : Array[int] = []
 	for client_id in recipients:
 		updated.append(int(client_id))
+		if !_announced.has(int(client_id)):
+			entered.append(int(client_id))
+	_announced = updated.duplicate()
+	for client_id in provisional:
+		if !updated.has(int(client_id)):
+			updated.append(int(client_id))
+	if !provisional.is_empty() and host_receives_state and !updated.has(GDSync.get_host()):
+		updated.append(GDSync.get_host())
 	
-	for client_id in updated:
-		if !_recipients.has(client_id):
-			client_entered.emit(client_id)
-			if client_id == GDSync.get_client_id():
-				_notify_synchronized_nodes("_interest_object_local_entered", client_id)
-			elif _last_authority == GDSync.get_client_id():
-				_notify_synchronized_nodes("_interest_object_client_entered", client_id)
-	for client_id in _recipients:
+	var previous : Array[int] = _recipients
+	_recipients = updated
+	for client_id in entered:
+		client_entered.emit(client_id)
+		if _uninterrupted.has(client_id) and _has_present_owner():
+			continue
+		if client_id == GDSync.get_client_id():
+			_notify_synchronized_nodes("_interest_object_local_entered", client_id)
+		elif _last_authority == GDSync.get_client_id():
+			_notify_synchronized_nodes("_interest_object_client_entered", client_id)
+	for client_id in previous:
 		if !updated.has(client_id):
+			_uninterrupted.erase(client_id)
 			client_exited.emit(client_id)
 			if client_id != GDSync.get_client_id() and _last_authority == GDSync.get_client_id():
 				_notify_synchronized_nodes("_interest_object_client_exited", client_id)
-	_recipients = updated
 	_update_parent_visibility()
 
 
@@ -338,10 +375,14 @@ func _notify_synchronized_nodes(method : StringName, client_id : int) -> void:
 
 
 func _get_authority() -> int:
-	var owner_id : int = GDSync.get_gdsync_owner(self)
-	if owner_id >= 0 and GDSync.lobby_get_all_clients().has(owner_id):
-		return owner_id
+	if _has_present_owner():
+		return GDSync.get_gdsync_owner(self)
 	return GDSync.get_host()
+
+
+func _has_present_owner() -> bool:
+	var owner_id : int = GDSync.get_gdsync_owner(self)
+	return owner_id >= 0 and GDSync.lobby_get_all_clients().has(owner_id)
 
 
 func _get_target() -> Node:
@@ -368,13 +409,23 @@ func _get_position(target_node : Node) -> Vector3:
 
 
 func _owner_changed(_owner_id : int) -> void:
+	_uninterrupted.clear()
 	_force_interest_report()
 
 
 func _host_changed(_is_host : bool, _host_id : int) -> void:
-	_recipients.clear()
+	var previous : Array[int] = _recipients
+	_announced = []
+	_uninterrupted = []
+	_recipients = []
 	_force_interest_report()
+	if !is_inside_tree():
+		return
+	GDSync._interest_manager.apply_cached_recipients(self)
+	_uninterrupted = _recipients.filter(func(client_id): return previous.has(client_id))
 	_update_parent_visibility()
+	await get_tree().create_timer(_INTEREST.HOST_CHANGE_REPEAT_TIME).timeout
+	_force_interest_report()
 
 
 func _get_property_list() -> Array[Dictionary]:

@@ -4,15 +4,19 @@ extends EditorPlugin
 # Copyright (c) 2023-present GD-Sync.
 # All rights reserved.
 #
-# Redistribution and use in source form, with or without modification,
+# Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
 #
 # 1. Redistributions of source code must retain the above copyright notice,
 #    this list of conditions and the following disclaimer.
 #
-# 2. Neither the name of GD-Sync nor the names of its contributors may be used
-#    to endorse or promote products derived from this software without specific
-#    prior written permission.
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its contributors may
+#    be used to endorse or promote products derived from this software without
+#    specific prior written permission.
 #
 # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 # EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -33,8 +37,9 @@ const CSHARP_PATH : String = "res://addons/GD-Sync/GDSync.cs"
 const CSHARP_UID_PATH : String = "res://addons/GD-Sync/GDSync.cs.uid"
 
 const KeyStore = preload("res://addons/GD-Sync/Scripts/KeyStore.gd")
+const UpdateRecovery = preload("res://addons/GD-Sync/UpdateRecovery.gd")
 
-var version : String = "1.0.2"
+var version : String = "1.1"
 
 var debugger = GDSyncProfiler.new()
 var export_plugin : EditorExportPlugin = GDSyncExportPlugin.new()
@@ -64,6 +69,7 @@ func _enter_tree() -> void:
 		print_rich("[color=#408EAB]	- Steam integration detected and enabled.[/color]")
 	
 	_relocate_api_keys()
+	UpdateRecovery.cleanup()
 	
 	config_menu = load("res://addons/GD-Sync/UI/ConfigMenu/ConfigMenu.tscn").instantiate()
 	config_menu.plugin = self
@@ -75,8 +81,11 @@ func _enter_tree() -> void:
 	_initialize_remote_call_validator()
 	add_debugger_plugin(debugger)
 	add_export_plugin(export_plugin)
+	_cap_poll_generation += 1
+	_poll_cap_notices(_cap_poll_generation)
 
 func _exit_tree() -> void:
+	_cap_poll_generation += 1
 	_disable_remote_call_validator()
 	remove_tool_menu_item("GD-Sync")
 	
@@ -764,3 +773,68 @@ func _update_all_message_positions() -> void:
 			cumulative_height += message.get_height()
 		message.update_position(cumulative_height)
 #endregion
+
+const _CAP_POLL_SECONDS := 1800.0
+const _CAP_LOAD_BALANCERS : PackedStringArray = ["lb1.gd-sync.com", "lb2.gd-sync.com"]
+
+var _cap_poll_generation : int = 0
+var _cap_toasts_shown : Dictionary = {}
+
+func _poll_cap_notices(generation : int) -> void:
+	if generation != _cap_poll_generation:
+		return
+	await _fetch_cap_band()
+	if generation != _cap_poll_generation or !is_inside_tree():
+		return
+	await get_tree().create_timer(_CAP_POLL_SECONDS).timeout
+	_poll_cap_notices(generation)
+
+func _fetch_cap_band() -> void:
+	var keys : Dictionary = KeyStore.load_keys()
+	var public_key := str(keys.get("PublicKey", ""))
+	if public_key.is_empty():
+		return
+	for address in _CAP_LOAD_BALANCERS:
+		var request := HTTPRequest.new()
+		request.timeout = 10
+		get_editor_interface().get_base_control().add_child(request)
+		var err := request.request(
+			"https://" + address + "/capstatus",
+			["Content-Type: text/plain"],
+			HTTPClient.METHOD_POST,
+			public_key
+		)
+		if err != OK:
+			request.queue_free()
+			continue
+		var completed : Array = await request.request_completed
+		if is_instance_valid(request):
+			request.queue_free()
+		if int(completed[1]) != 200 or !is_inside_tree():
+			continue
+		var band := int(completed[3].get_string_from_utf8().strip_edges())
+		_show_cap_toast(band)
+		return
+
+func _show_cap_toast(band : int) -> void:
+	if band < 50 or !is_inside_tree():
+		return
+	var shown := band
+	if band >= 100:
+		shown = 100
+	elif band >= 75:
+		shown = 75
+	if _cap_toasts_shown.has(shown):
+		return
+	for level in [50, 75, 100]:
+		if level <= shown:
+			_cap_toasts_shown[level] = true
+	var link := " [color=#408EAB][url=https://www.gd-sync.com]View plans[/url][/color]"
+	var message := ""
+	if shown == 100:
+		message = "GD-Sync has reached its data cap, so players can no longer connect. Upgrading lets them connect again."
+	elif shown == 75:
+		message = "GD-Sync has used most of its data cap. Upgrading keeps everyone online instead of waiting for a reset."
+	else:
+		message = "GD-Sync has used half of its data cap. Upgrading now keeps your players online as your game grows."
+	show_message(message + link, 12.0)

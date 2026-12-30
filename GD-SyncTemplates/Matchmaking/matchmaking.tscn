@@ -1,0 +1,82 @@
+[gd_scene load_steps=2 format=3 uid="uid://y83r0v7i7qclk"]
+
+[ext_resource type="Script" path="res://GD-SyncTemplates/Matchmaking/matchmaking.gd" id="1_pvy1u"]
+
+[node name="Matchmaking" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_pvy1u")
+
+[node name="PanelContainer" type="PanelContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="MarginContainer" type="MarginContainer" parent="PanelContainer"]
+layout_mode = 2
+theme_override_constants/margin_left = 16
+theme_override_constants/margin_top = 16
+theme_override_constants/margin_right = 16
+theme_override_constants/margin_bottom = 16
+
+[node name="VBoxContainer" type="VBoxContainer" parent="PanelContainer/MarginContainer"]
+layout_mode = 2
+
+[node name="Title" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 24
+text = "Matchmaking"
+
+[node name="HSeparator" type="HSeparator" parent="PanelContainer/MarginContainer/VBoxContainer"]
+layout_mode = 2
+
+[node name="Center" type="CenterContainer" parent="PanelContainer/MarginContainer/VBoxContainer"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="VBoxContainer" type="VBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/Center"]
+layout_mode = 2
+custom_minimum_size = Vector2(360, 0)
+
+[node name="StatusText" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+autowrap_mode = 2
+horizontal_alignment = 1
+text = "Find other players to play with."
+
+[node name="TimeText" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(0, 56)
+theme_override_font_sizes/font_size = 40
+horizontal_alignment = 1
+
+[node name="FindButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "FIND MATCH"
+
+[node name="CancelButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "CANCEL"
+
+[node name="ErrorText" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+autowrap_mode = 2
+horizontal_alignment = 1
+custom_minimum_size = Vector2(0, 52)
+
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer/FindButton" to="." method="_on_find_button_pressed"]
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/Center/VBoxContainer/CancelButton" to="." method="_on_cancel_button_pressed"]

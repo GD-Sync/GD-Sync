@@ -3,15 +3,19 @@ extends Node
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -47,6 +51,9 @@ var owner_cache : Dictionary = {}
 
 var lobby_name : String = ""
 var lobby_password : String = ""
+var _previous_lobby_name : String = ""
+var _previous_lobby_password : String = ""
+var _own_visibility = null
 var own_lobby : bool = false
 var synced_time : float = 0.0
 var multiplayer_clock_synced : bool = false
@@ -79,13 +86,13 @@ func _ready() -> void:
 	connection_controller = GDSync._connection_controller
 	logger = GDSync._logger
 	
-	GDSync.expose_func(sync_timer)
+	GDSync.expose_func(sync_timer, ENUMS.EXPOSE_PERMISSION.HOST)
 	GDSync.expose_func(get_timer_latency)
 	GDSync.expose_func(timer_latency_callback)
-	GDSync.expose_func(register_event)
-	GDSync.expose_func(load_scene)
+	GDSync.expose_func(register_event, ENUMS.EXPOSE_PERMISSION.HOST)
+	GDSync.expose_func(load_scene, ENUMS.EXPOSE_PERMISSION.HOST)
 	GDSync.expose_func(mark_scene_ready)
-	GDSync.expose_func(switch_scene_success)
+	GDSync.expose_func(switch_scene_success, ENUMS.EXPOSE_PERMISSION.HOST)
 	GDSync.expose_func(switch_scene_failed)
 	GDSync.expose_func(ping_send)
 	GDSync.expose_func(ping_return)
@@ -135,6 +142,9 @@ func handle_events() -> void:
 		GDSync.call_func(sync_timer, now)
 
 func sync_timer(time : float) -> void:
+	var sender := get_sender_id()
+	if sender < 0 or sender != GDSync._connection_controller.host:
+		return
 	_sync_host_sec = time
 	_sync_received_msec = Time.get_ticks_msec()
 	_sync_latency_sum = 0.0
@@ -199,20 +209,35 @@ func broadcast_player_data() -> void:
 			GDSync.player_set_data(key, own_data[key])
 
 func set_lobby_data(name : String, password : String) -> void:
+	_previous_lobby_name = lobby_name
+	_previous_lobby_password = lobby_password
 	_sync_generation += 1
 	_set_synced_time(0.0)
 	_next_clock_sync_msec = 0
 	multiplayer_clock_synced = false
 	lobby_name = name
 	lobby_password = password
+	request_processor.set_gameplay_sync_allowed(true)
+	_own_visibility = null
 	
 	logger.register_profiler_data("lobby_name", lobby_name)
 	logger.register_profiler_data("lobby_password", password)
+
+func lobby_join_failed(name : String) -> void:
+	if lobby_name != name:
+		return
+	lobby_name = _previous_lobby_name
+	lobby_password = _previous_lobby_password
+	if lobby_data.is_empty():
+		request_processor.set_gameplay_sync_allowed(false)
+	logger.register_profiler_data("lobby_name", lobby_name)
+	logger.register_profiler_data("lobby_password", lobby_password)
 
 func lobby_created() -> void:
 	own_lobby = true
 
 func lobby_left() -> void:
+	request_processor.set_gameplay_sync_allowed(false)
 	var own_id = GDSync.get_client_id()
 	
 	lobby_data.clear()
@@ -227,6 +252,7 @@ func lobby_left() -> void:
 	
 	lobby_name = ""
 	lobby_password = ""
+	_own_visibility = null
 	own_lobby = false
 	
 	_sync_generation += 1
@@ -267,6 +293,8 @@ func host_changed(is_host : bool, _new_host_id : int) -> void:
 	if is_host:
 		multiplayer_clock_synced = true
 		check_scene_ready()
+	else:
+		_own_visibility = null
 
 func get_all_clients() -> Array:
 	return player_data.keys()
@@ -281,13 +309,12 @@ var _incoming_caller_id : int = -1
 
 func begin_incoming_request(caller_id : int) -> void:
 	_incoming_caller_id = caller_id
-	if caller_id >= 0:
-		sender_id = caller_id
+	sender_id = caller_id
 
 func end_incoming_request() -> void:
 	_incoming_caller_id = -1
 
-func is_caller_permitted(permission : int, caller_id : int = -1) -> bool:
+func is_caller_permitted(permission : int, caller_id : int = -1, node : Object = null) -> bool:
 	if permission == ENUMS.EXPOSE_PERMISSION.ANYONE:
 		return true
 	if caller_id < 0:
@@ -300,6 +327,8 @@ func is_caller_permitted(permission : int, caller_id : int = -1) -> bool:
 			return caller_id == host_id
 		ENUMS.EXPOSE_PERMISSION.CLIENT:
 			return host_id >= 0 and caller_id != host_id
+		ENUMS.EXPOSE_PERMISSION.OWNER:
+			return node is Node and caller_id == get_gdsync_owner(node)
 	return true
 
 func nodepath_is_cached(node_path : String) -> bool:
@@ -414,7 +443,7 @@ func get_player_data(client_id : int, key : String, default):
 			return data[key]
 	return default
 
-func has_player_data(client_id : int, key : String, default) -> bool:
+func has_player_data(client_id : int, key : String) -> bool:
 	if player_data.has(client_id):
 		var data : Dictionary = player_data[client_id]
 		if data.has(key):
@@ -440,11 +469,23 @@ func override_player_data(data : Dictionary) -> void:
 
 func override_lobby_data(data : Dictionary) -> void:
 	lobby_data = data
+	if _own_visibility != null:
+		lobby_data["Public"] = _own_visibility
 	logger.register_profiler_data("lobby_data", lobby_data)
 
 func get_lobby_player_limit() -> int:
 	if !lobby_data.has("PlayerLimit"): return 0
 	return lobby_data["PlayerLimit"]
+
+func set_lobby_visibility(public : bool) -> void:
+	if !GDSync.is_host() or lobby_data.is_empty(): return
+	_own_visibility = public
+	lobby_data["Public"] = public
+
+func set_lobby_password(password : String) -> void:
+	if !GDSync.is_host() or lobby_name.is_empty(): return
+	lobby_password = password
+	logger.register_profiler_data("lobby_password", lobby_password)
 
 func get_lobby_visibility() -> bool:
 	if !lobby_data.has("Public"): return false
@@ -850,7 +891,7 @@ func emit_signal_remote(id : String, signal_name : String, params : Array) -> vo
 			push_error("Attempted to emit a protected signal \""+signal_name+"\" on "+id+", please expose it using GDSync.expose_signal() or GDSync.expose_node()/GDSync.expose_resource().")
 			return
 	if !object_is_exposed(object):
-		if !is_caller_permitted(get_signal_permission(object, signal_name)):
+		if !is_caller_permitted(get_signal_permission(object, signal_name), -1, object):
 			return
 	
 	if !object.has_signal(signal_name):

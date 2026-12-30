@@ -4,15 +4,19 @@ extends Control
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -46,6 +50,9 @@ func _ready():
 		%CSharpSupport.button_pressed = ProjectSettings.get_setting("GD-Sync/csharp")
 	if ProjectSettings.has_setting("GD-Sync/uniqueUsername"):
 		%UniqueUsernames.button_pressed = ProjectSettings.get_setting("GD-Sync/uniqueUsername")
+	%HostMigration.button_pressed = true
+	if ProjectSettings.has_setting("GD-Sync/hostMigration"):
+		%HostMigration.button_pressed = ProjectSettings.get_setting("GD-Sync/hostMigration")
 	if ProjectSettings.has_setting("GD-Sync/scriptValidation"):
 		%ScriptValidation.button_pressed = ProjectSettings.get_setting("GD-Sync/scriptValidation")
 	
@@ -100,6 +107,10 @@ func _on_unique_usernames_toggled(button_pressed):
 	ProjectSettings.set_setting("GD-Sync/uniqueUsername", button_pressed)
 	ProjectSettings.save()
 
+func _on_host_migration_toggled(button_pressed):
+	ProjectSettings.set_setting("GD-Sync/hostMigration", button_pressed)
+	ProjectSettings.save()
+
 func _on_script_validation_toggled(button_pressed) -> void:
 	ProjectSettings.set_setting("GD-Sync/scriptValidation", button_pressed)
 	ProjectSettings.save()
@@ -122,4 +133,4 @@ func _on_update_button_pressed() -> void:
 	if result:
 		plugin.show_message("[color=#61ff71][b]The newest version of GD-Sync has been installed. Please restart the engine to complete the update.[/b][/color]", 10.0)
 	else:
-		plugin.show_message("[color=indianred][b]GD-Sync failed to update. Please try downloading it from the Godot Asset Library instead.[/b][/color]")
+		plugin.show_message("[color=indianred][b]GD-Sync failed to update.[/b]\n"+updater.error+"[/color]", 20.0)

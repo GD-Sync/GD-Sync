@@ -1,0 +1,36 @@
+[gd_scene load_steps=2 format=3 uid="uid://0xcgsm6p6uqnw"]
+
+[ext_resource type="Script" path="res://GD-SyncTemplates/Scoreboard/scoreboard_label.gd" id="1_islwi"]
+
+[node name="ScoreboardLabel" type="HBoxContainer"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+size_flags_horizontal = 3
+script = ExtResource("1_islwi")
+
+[node name="Username" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Username"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="Score" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "0"
+horizontal_alignment = 2
+clip_text = true
+
+[node name="Ping" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "-"
+horizontal_alignment = 2
+clip_text = true

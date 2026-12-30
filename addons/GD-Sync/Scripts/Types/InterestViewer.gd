@@ -6,15 +6,19 @@ class_name InterestViewer
 # Copyright (c) 2023-present GD-Sync.
 # All rights reserved.
 #
-# Redistribution and use in source form, with or without modification,
+# Redistribution and use in source and binary forms, with or without modification,
 # are permitted provided that the following conditions are met:
 #
 # 1. Redistributions of source code must retain the above copyright notice,
 #    this list of conditions and the following disclaimer.
 #
-# 2. Neither the name of GD-Sync nor the names of its contributors may be used
-#    to endorse or promote products derived from this software without specific
-#    prior written permission.
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its contributors may
+#    be used to endorse or promote products derived from this software without
+#    specific prior written permission.
 #
 # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 # EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -41,6 +45,7 @@ class_name InterestViewer
 ## [br][br]The host uses this to decide which objects are in range. Higher values make
 ## objects appear and disappear more smoothly as the player moves, at a small bandwidth cost.
 ## This has nothing to do with how often your actual game state is synchronized.
+## Nothing is sent while the player stands still.
 @export_range(1.0, 30.0, 1.0, "or_greater") var update_rate : float = 5.0
 ## Which categories of objects this player is allowed to receive.
 ## [br][br]An [InterestObject] reaches this player only if they share at least one enabled layer.
@@ -51,6 +56,11 @@ class_name InterestViewer
 var GDSync
 var _cooldown : float = 0.0
 var _force_report : bool = true
+var _last_report : Array = []
+var _rest_time : float = 0.0
+var _confirmed : bool = false
+
+const _INTEREST = preload("res://addons/GD-Sync/Scripts/InterestManager.gd")
 
 
 func _ready() -> void:
@@ -68,6 +78,7 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if Engine.is_editor_hint() or GDSync == null:
 		return
+	_force_interest_report()
 	var owner_id : int = GDSync.get_gdsync_owner(self)
 	if owner_id >= 0:
 		GDSync._interest_manager.unregister_viewer(str(get_path()), owner_id)
@@ -76,11 +87,15 @@ func _process(delta : float) -> void:
 	if !GDSync.is_active() or !_is_local_viewer():
 		return
 	
+	if !GDSync._interest_manager.can_report():
+		_force_interest_report()
+		return
+	
 	_cooldown -= delta
+	_rest_time += delta
 	if !_force_report and _cooldown > 0.0:
 		return
 	
-	_force_report = false
 	_cooldown = 1.0 / maxf(update_rate, 1.0)
 	var target_node := _get_target()
 	if target_node == null:
@@ -90,12 +105,25 @@ func _process(delta : float) -> void:
 	if viewer_dimension == 0:
 		return
 	
+	var report : Array = [str(get_path()), _get_position(target_node), viewer_dimension, interest_layers]
+	var changed : bool = report != _last_report
+	if changed:
+		_rest_time = 0.0
+		_confirmed = false
+	elif !_force_report and (_confirmed or _rest_time < _INTEREST.REST_TIME):
+		return
+	
+	var reliable : bool = _force_report or !changed
+	_confirmed = reliable
+	_force_report = false
+	_last_report = report
 	GDSync._interest_manager.report_viewer(
-		str(get_path()),
+		report[0],
 		GDSync.get_client_id(),
-		_get_position(target_node),
+		report[1],
 		viewer_dimension,
-		interest_layers
+		interest_layers,
+		reliable
 	)
 
 func _force_interest_report() -> void:
@@ -130,6 +158,10 @@ func _owner_changed(_owner_id : int) -> void:
 	_force_interest_report()
 
 func _host_changed(_is_host : bool, _host_id : int) -> void:
+	_force_interest_report()
+	if !is_inside_tree():
+		return
+	await get_tree().create_timer(_INTEREST.HOST_CHANGE_REPEAT_TIME).timeout
 	_force_interest_report()
 
 func _get_configuration_warnings() -> PackedStringArray:

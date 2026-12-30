@@ -3,15 +3,19 @@ extends Node
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -56,6 +60,9 @@ var fallback_reservation_id: String = ""
 var rollback_error: int = ENUMS.LOBBY_SWITCH_ERROR.DESTINATION_UNREACHABLE
 var use_websocket: bool = false
 var pending_tunnel_address: String = ""
+var party_mode: bool = false
+var party_code: String = ""
+var party_error: int = ENUMS.PARTY_ERROR.SWITCH_FAILED
 
 
 func _ready() -> void:
@@ -76,11 +83,7 @@ func begin(data: Dictionary) -> void:
 	lobby_name = str(data.get("LobbyName", ""))
 	connect_time = float(data.get("ConnectTime", 0.0))
 	fallback_reservation_id = str(data.get("FallbackReservationId", ""))
-	use_websocket = (
-		connection_controller.client is WebSocketPeer
-		or connection_controller.client is WebSocketMultiplayerPeer
-		or connection_controller.is_web_export
-	)
+	use_websocket = connection_controller.uses_web_hub()
 	if destination_address.is_empty() or reservation_id.is_empty() or proof.is_empty():
 		fail_permanently(ENUMS.LOBBY_SWITCH_ERROR.INVALID_RESERVATION)
 		return
@@ -95,6 +98,32 @@ func begin(data: Dictionary) -> void:
 
 func is_active() -> bool:
 	return state != _SwitchState.IDLE
+
+
+func begin_party(address: String, code: String) -> void:
+	reset()
+	party_mode = true
+	party_code = code
+	source_address = connection_controller.tunnel_address if connection_controller.uses_web_hub() else connection_controller.server_ip
+	destination_address = address
+	use_websocket = connection_controller.uses_web_hub()
+	_set_state(_SwitchState.CONNECTING_DESTINATION)
+	pending_tunnel_address = destination_address
+	request_processor.clear_for_server_switch()
+	connection_controller.switch_server(destination_address, use_websocket)
+
+
+func party_joined() -> void:
+	if party_mode and state == _SwitchState.JOINING_DESTINATION:
+		reset()
+
+
+func party_join_failed(error: int) -> bool:
+	if party_mode and state == _SwitchState.JOINING_DESTINATION:
+		party_error = error
+		rollback(ENUMS.LOBBY_SWITCH_ERROR.JOIN_FAILED)
+		return true
+	return false
 
 
 func _process(_delta : float) -> void:
@@ -149,7 +178,7 @@ func _timed_out(error : int) -> void:
 
 
 func _should_web_tunnel() -> bool:
-	return connection_controller.is_web_export
+	return connection_controller.uses_web_hub()
 
 
 func connection_secured() -> bool:
@@ -164,7 +193,7 @@ func connection_secured() -> bool:
 		_join_destination()
 		return true
 	if state == _SwitchState.ROLLING_BACK:
-		if _should_web_tunnel():
+		if _should_web_tunnel() and !pending_tunnel_address.is_empty():
 			_set_state(_SwitchState.TUNNELING_ROLLBACK)
 			request_processor.create_tunnel_to_request(pending_tunnel_address)
 			return true
@@ -179,7 +208,7 @@ func tunnel_ready() -> void:
 		return
 	request_processor.clear_for_server_switch()
 	_refresh_state_deadline()
-	connection_controller.reset_session_keep_socket()
+	connection_controller.reset_session_keep_socket(pending_tunnel_address)
 
 
 func tunnel_local() -> void:
@@ -205,6 +234,8 @@ func transport_failed() -> bool:
 
 
 func lobby_joined() -> void:
+	if party_mode:
+		return
 	if state == _SwitchState.RESTORING_SOURCE:
 		finish_rollback()
 		return
@@ -215,9 +246,12 @@ func lobby_joined() -> void:
 			source_address,
 			fallback_reservation_id)
 	reset()
+	GDSync._party_controller.lobby_switch_completed()
 
 
 func lobby_join_failed() -> bool:
+	if party_mode:
+		return false
 	if state == _SwitchState.RESTORING_SOURCE:
 		fail_permanently(ENUMS.LOBBY_SWITCH_ERROR.ROLLBACK_FAILED)
 		return true
@@ -240,18 +274,29 @@ func rollback(error: int) -> void:
 
 func finish_rollback() -> void:
 	var error := rollback_error
+	var was_party : bool = party_mode
+	var failed_party_code : String = party_code
+	var failed_party_error : int = party_error
 	reset()
+	if was_party:
+		GDSync.party_join_failed.emit(failed_party_code, failed_party_error)
+		return
 	GDSync.lobby_switch_failed.emit(error)
 	matchmaking_controller.lobby_join_failed()
 
 
 func fail_permanently(error: int) -> void:
 	var was_switching : bool = state != _SwitchState.IDLE
+	var was_party : bool = party_mode
+	var failed_party_code : String = party_code
 	reset()
 	
 	if was_switching:
 		connection_controller.reset_multiplayer(true)
 	
+	if was_party:
+		GDSync.party_join_failed.emit(failed_party_code, ENUMS.PARTY_ERROR.SWITCH_FAILED)
+		return
 	GDSync.lobby_switch_failed.emit(error)
 	matchmaking_controller.lobby_join_failed()
 
@@ -259,6 +304,9 @@ func fail_permanently(error: int) -> void:
 func _join_destination() -> void:
 	_set_state(_SwitchState.JOINING_DESTINATION)
 	session_controller.broadcast_player_data()
+	if party_mode:
+		GDSync._party_controller.send_pending_join()
+		return
 	if connect_time > 0.0:
 		request_processor.set_connect_time(connect_time)
 	request_processor.create_join_lobby_with_ticket_request(reservation_id, proof)
@@ -285,3 +333,6 @@ func reset() -> void:
 	rollback_error = ENUMS.LOBBY_SWITCH_ERROR.DESTINATION_UNREACHABLE
 	use_websocket = false
 	pending_tunnel_address = ""
+	party_mode = false
+	party_code = ""
+	party_error = ENUMS.PARTY_ERROR.SWITCH_FAILED

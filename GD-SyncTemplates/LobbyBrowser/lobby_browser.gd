@@ -29,7 +29,9 @@ func lobbies_received(lobbies : Array):
 	
 	for lobby_data in lobbies:
 		var lobby_name : String = lobby_data["Name"]
-		var lobby_label : Node = lobby_list.get_node_or_null(lobby_name)
+		var lobby_label : Node = null
+		for label in lobby_labels:
+			if label.lobby_name == lobby_name: lobby_label = label
 		
 		if lobby_label == null:
 			lobby_label = LABEL_SCENE.instantiate()

@@ -3,15 +3,19 @@ extends Node
 #Copyright (c) 2023-present GD-Sync.
 #All rights reserved.
 #
-#Redistribution and use in source form, with or without modification,
+#Redistribution and use in source and binary forms, with or without modification,
 #are permitted provided that the following conditions are met:
 #
 #1. Redistributions of source code must retain the above copyright notice,
 #   this list of conditions and the following disclaimer.
 #
-#2. Neither the name of GD-Sync nor the names of its contributors may be used
-#   to endorse or promote products derived from this software without specific
-#   prior written permission.
+#2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+#3. Neither the name of the copyright holder nor the names of its contributors may
+#   be used to endorse or promote products derived from this software without
+#   specific prior written permission.
 #
 #THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
 #EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
@@ -40,6 +44,8 @@ var session_controller
 var data_controller
 var matchmaking_controller
 var server_switch_controller
+var party_controller
+var statistics_controller
 var logger
 
 var settings_applied : bool = false
@@ -52,6 +58,8 @@ func _ready() -> void:
 	data_controller = GDSync._data_controller
 	matchmaking_controller = GDSync._matchmaking_controller
 	server_switch_controller = GDSync._server_switch_controller
+	party_controller = GDSync._party_controller
+	statistics_controller = GDSync._statistics_controller
 	logger = GDSync._logger
 
 func has_packets(type : int) -> bool:
@@ -78,6 +86,7 @@ func clear_for_server_switch() -> void:
 	_senders_on_multiplayer_clock.clear()
 	_scene_swap_holding = false
 	_join_holding = false
+	_awaiting_join_data = false
 	_held_requests.clear()
 	settings_applied = false
 
@@ -86,6 +95,7 @@ const _MAX_PLAIN_REQUEST_BATCH_BYTES : int = 20480
 const _MAX_DECOMPRESSED_PACKET_BYTES : int = 2097152
 const _UNRELIABLE_WIRE_LIMIT : int = 1200
 const _UNRELIABLE_COMPRESS_HEADROOM : int = 64
+const _WIRE_ENVELOPE_BYTES : int = 32
 const _UNRELIABLE_AUTH_NONCE_PLACEHOLDER : int = 9223372036854775807
 const _TARGET_CLIENT_ID_MASK : int = 0x3FFFFFFF
 const _TARGET_PERMISSION_SHIFT : int = 30
@@ -95,6 +105,7 @@ const _UNRELIABLE_AUTH_KEY : String = "_gdsn"
 const _UNRELIABLE_NONCE_WINDOW_MS : int = 300000
 const _UNRELIABLE_UNSYNCED_SENDER_MS : int = 300000
 var _unreliable_nonce_counter : int = 0
+var _unreliable_auth_size : int = _measure_unreliable_auth()
 var _seen_unreliable_nonces : Dictionary = {}
 var _senders_on_multiplayer_clock : Dictionary = {}
 
@@ -245,53 +256,32 @@ func package_requests(type : int) -> PackedByteArray:
 	return return_bytes
 
 func _detach_unreliable_batch(requests : Array, packet_type : int) -> Array:
-	if requests.is_empty():
-		return []
-	var fit : int = 1
-	var lo : int = 1
-	var hi : int = requests.size()
-	while lo <= hi:
-		var mid : int = (lo + hi) >> 1
-		if _unreliable_prefix_fits(requests, mid, packet_type):
-			fit = mid
-			lo = mid + 1
-		else:
-			hi = mid - 1
-	var batch : Array = []
-	for i in fit:
-		var request = requests[i]
+	var plain_size : int = var_to_bytes({packet_type: []}).size()
+	var count : int = 0
+	for request in requests:
+		var encoded : PackedByteArray = var_to_bytes(request)
+		plain_size += encoded.size()
 		if request is Array:
-			_stamp_unreliable_auth(request)
-		batch.append(request)
-	for i in fit:
-		requests.pop_front()
+			plain_size += _unreliable_auth_size
+		if count > 0 and _estimate_unreliable_wire_bytes(plain_size) > _UNRELIABLE_WIRE_LIMIT:
+			break
+		if request is Array:
+			_stamp_unreliable_auth(request, encoded)
+		count += 1
+	var batch : Array = requests.slice(0, count)
+	requests.assign(requests.slice(count))
 	return batch
 
-func _unreliable_prefix_fits(requests : Array, count : int, packet_type : int) -> bool:
-	var batch : Array = []
-	for i in count:
-		var request = requests[i]
-		if request is Array:
-			var copy : Array = request.duplicate(true)
-			var mac := PackedByteArray()
-			mac.resize(32)
-			copy.append({_UNRELIABLE_AUTH_KEY: [1, _UNRELIABLE_AUTH_NONCE_PLACEHOLDER, mac]})
-			batch.append(copy)
-		else:
-			batch.append(request)
-	var plain : PackedByteArray = var_to_bytes({packet_type: batch})
-	return _estimate_unreliable_wire_bytes(plain) <= _UNRELIABLE_WIRE_LIMIT
+func _measure_unreliable_auth() -> int:
+	var mac := PackedByteArray()
+	mac.resize(32)
+	return var_to_bytes({_UNRELIABLE_AUTH_KEY: [1, _UNRELIABLE_AUTH_NONCE_PLACEHOLDER, mac]}).size()
 
-func _estimate_unreliable_wire_bytes(plain : PackedByteArray) -> int:
-	var pad : int = 16 - (plain.size() % 16)
-	if pad == 0:
-		pad = 16
-	var cipher_len : int = plain.size() + pad
+func _estimate_unreliable_wire_bytes(plain_size : int) -> int:
+	var cipher_len : int = plain_size + 16 - (plain_size % 16)
 	if connection_controller.is_local():
 		return cipher_len
-	var blob := PackedByteArray()
-	blob.resize(cipher_len + _UNRELIABLE_COMPRESS_HEADROOM)
-	return var_to_bytes([cipher_len, 0, blob]).size()
+	return cipher_len + _UNRELIABLE_COMPRESS_HEADROOM + _WIRE_ENVELOPE_BYTES
 
 func _requests_from_payload_bytes(data : PackedByteArray) -> Array:
 	if data.is_empty():
@@ -334,17 +324,19 @@ func _next_unreliable_nonce() -> int:
 	_unreliable_nonce_counter = (_unreliable_nonce_counter + 1) & 0xFFFF
 	return (_multiplayer_time_ms() << 16) | _unreliable_nonce_counter
 
-func _unreliable_mac(request : Array, nonce : int) -> PackedByteArray:
+func _unreliable_mac(encoded_request : PackedByteArray, nonce : int) -> PackedByteArray:
+	if connection_controller._PRIVATE_KEY.is_empty():
+		return PackedByteArray()
 	var ctx : HMACContext = HMACContext.new()
 	if ctx.start(HashingContext.HASH_SHA256, connection_controller._PRIVATE_KEY.to_utf8_buffer()) != OK:
 		return PackedByteArray()
-	ctx.update(var_to_bytes(request))
+	ctx.update(encoded_request)
 	ctx.update(var_to_bytes(nonce))
 	return ctx.finish()
 
-func _stamp_unreliable_auth(request : Array) -> void:
+func _stamp_unreliable_auth(request : Array, encoded_request : PackedByteArray) -> void:
 	var nonce : int = _next_unreliable_nonce()
-	request.append({_UNRELIABLE_AUTH_KEY: [1, nonce, _unreliable_mac(request, nonce)]})
+	request.append({_UNRELIABLE_AUTH_KEY: [1, nonce, _unreliable_mac(encoded_request, nonce)]})
 
 func clear_unreliable_nonces() -> void:
 	_seen_unreliable_nonces.clear()
@@ -399,7 +391,7 @@ func _accept_incoming_request(request : Array) -> bool:
 	
 	request.resize(request.size() - 1)
 	var nonce : int = int(auth[1])
-	if !_macs_equal(_unreliable_mac(request, nonce), auth[2]):
+	if !_macs_equal(_unreliable_mac(var_to_bytes(request), nonce), auth[2]):
 		logger.write_error("Dropped a packet whose authentication check failed.")
 		return false
 	var sender_id : int = -1
@@ -520,7 +512,16 @@ func get_request_origin_data(r : Array) -> Dictionary:
 
 var _scene_swap_holding : bool = false
 var _join_holding : bool = false
+var _awaiting_join_data : bool = false
 var _held_requests : Array = []
+var _gameplay_sync_allowed : bool = false
+
+func set_gameplay_sync_allowed(allowed : bool) -> void:
+	_gameplay_sync_allowed = allowed
+	if allowed:
+		return
+	requestsRUDP.clear()
+	requestsUDP.clear()
 
 const _SCENE_SWAP_HANDSHAKE : PackedStringArray = [
 	"load_scene",
@@ -549,7 +550,7 @@ func flush_held_requests() -> void:
 		_dispatch_request(request)
 
 func _should_hold_request(request : Array) -> bool:
-	if !(_scene_swap_holding or _join_holding) or _is_scene_swap_handshake(request) or _is_lobby_data_received(request):
+	if !(_scene_swap_holding or _join_holding) or _is_scene_swap_handshake(request) or _is_lobby_data_received(request) or _is_server_disconnect(request):
 		return false
 	_held_requests.append(request)
 	return true
@@ -560,6 +561,13 @@ func _is_lobby_data_received(request : Array) -> bool:
 	if request.size() <= ENUMS.MESSAGE_DATA.TYPE or !(request[ENUMS.MESSAGE_DATA.TYPE] is int):
 		return false
 	return request[ENUMS.MESSAGE_DATA.TYPE] == ENUMS.MESSAGE_TYPE.LOBBY_DATA_RECEIVED
+
+func _is_server_disconnect(request : Array) -> bool:
+	if request[ENUMS.DATA.REQUEST_TYPE] != ENUMS.REQUEST_TYPE.MESSAGE:
+		return false
+	if request.size() <= ENUMS.MESSAGE_DATA.TYPE or !(request[ENUMS.MESSAGE_DATA.TYPE] is int):
+		return false
+	return request[ENUMS.MESSAGE_DATA.TYPE] == ENUMS.MESSAGE_TYPE.SERVER_DISCONNECT
 
 func _is_scene_swap_handshake(request : Array) -> bool:
 	var request_type : int = request[ENUMS.DATA.REQUEST_TYPE]
@@ -637,15 +645,21 @@ func process_message(request : Array) -> void:
 			if request.size() <= ENUMS.MESSAGE_DATA.VALUE: return
 			if connection_controller.is_local():
 				connection_controller.in_local_lobby = true
+			var joined_name : String = str(request[ENUMS.MESSAGE_DATA.VALUE])
+			if joined_name != "" and joined_name != session_controller.lobby_name:
+				session_controller.set_lobby_data(joined_name, "")
+			set_gameplay_sync_allowed(true)
 			data_controller.set_friend_status()
 			# LOBBY_DATA_RECEIVED can arrive first; holding then would never end.
 			_join_holding = session_controller.lobby_data.is_empty()
+			_awaiting_join_data = true
 			server_switch_controller.lobby_joined()
 			matchmaking_controller.lobby_joined()
 		ENUMS.MESSAGE_TYPE.LOBBY_JOIN_FAILED:
 			if request.size() <= ENUMS.MESSAGE_DATA.ERROR: return
 			if connection_controller.is_local():
 				connection_controller.leave_local_lobby_client()
+			session_controller.lobby_join_failed(request[ENUMS.MESSAGE_DATA.VALUE])
 			server_switch_controller.lobby_join_failed()
 			matchmaking_controller.lobby_join_failed()
 			GDSync.lobby_join_failed.emit(request[ENUMS.MESSAGE_DATA.VALUE], request[ENUMS.MESSAGE_DATA.ERROR])
@@ -661,7 +675,10 @@ func process_message(request : Array) -> void:
 		ENUMS.MESSAGE_TYPE.LOBBY_DATA_RECEIVED:
 			if request.size() <= ENUMS.MESSAGE_DATA.VALUE: return
 			session_controller.override_lobby_data(request[ENUMS.MESSAGE_DATA.VALUE])
-			GDSync.lobby_joined.emit(request[ENUMS.MESSAGE_DATA.VALUE]["Name"])
+			GDSync._steam.update_steam_lobby()
+			if _awaiting_join_data:
+				_awaiting_join_data = false
+				GDSync.lobby_joined.emit(request[ENUMS.MESSAGE_DATA.VALUE]["Name"])
 			await get_tree().process_frame
 			_join_holding = false
 			flush_held_requests()
@@ -692,6 +709,8 @@ func process_message(request : Array) -> void:
 			GDSync.lobby_received.emit(request[ENUMS.MESSAGE_DATA.VALUE])
 		ENUMS.MESSAGE_TYPE.LOBBY_NAME_CHANGED:
 			if request.size() <= ENUMS.MESSAGE_DATA.VALUE: return
+			session_controller.lobby_name = request[ENUMS.MESSAGE_DATA.VALUE]
+			data_controller.set_friend_status()
 			GDSync.lobby_name_changed.emit(request[ENUMS.MESSAGE_DATA.VALUE])
 		ENUMS.MESSAGE_TYPE.LOBBY_NAME_CHANGE_FAILED:
 			if request.size() <= ENUMS.MESSAGE_DATA.VALUE2: return
@@ -713,7 +732,10 @@ func process_message(request : Array) -> void:
 			matchmaking_controller.cancelled(request[ENUMS.MESSAGE_DATA.VALUE])
 		ENUMS.MESSAGE_TYPE.SWITCH_SERVER_PREPARED:
 			if request.size() <= ENUMS.MESSAGE_DATA.VALUE or !(request[ENUMS.MESSAGE_DATA.VALUE] is Dictionary): return
-			server_switch_controller.begin(request[ENUMS.MESSAGE_DATA.VALUE])
+			var prepared_data : Dictionary = request[ENUMS.MESSAGE_DATA.VALUE]
+			if prepared_data.has("PartyCode") and str(prepared_data["PartyCode"]) != "":
+				party_controller.prepare_rejoin(str(prepared_data["PartyCode"]))
+			server_switch_controller.begin(prepared_data)
 		ENUMS.MESSAGE_TYPE.MATCHMAKING_SWITCH_PREPARED:
 			if request.size() <= ENUMS.MESSAGE_DATA.VALUE or !(request[ENUMS.MESSAGE_DATA.VALUE] is Dictionary): return
 			var switch_data: Dictionary = request[ENUMS.MESSAGE_DATA.VALUE]
@@ -727,6 +749,43 @@ func process_message(request : Array) -> void:
 			server_switch_controller.tunnel_failed()
 		ENUMS.MESSAGE_TYPE.TUNNEL_LOCAL:
 			server_switch_controller.tunnel_local()
+		ENUMS.MESSAGE_TYPE.SERVER_DISCONNECT:
+			var disconnect_reason : String = ""
+			if request.size() > ENUMS.MESSAGE_DATA.VALUE:
+				disconnect_reason = str(request[ENUMS.MESSAGE_DATA.VALUE])
+			connection_controller.notify_server_disconnect(disconnect_reason)
+		ENUMS.MESSAGE_TYPE.STATISTIC_REJECTED:
+			if request.size() <= ENUMS.MESSAGE_DATA.VALUE2: return
+			statistics_controller.rejected(str(request[ENUMS.MESSAGE_DATA.VALUE]), int(request[ENUMS.MESSAGE_DATA.VALUE2]))
+		ENUMS.MESSAGE_TYPE.NOTIFICATION:
+			if request.size() <= ENUMS.MESSAGE_DATA.VALUE or !(request[ENUMS.MESSAGE_DATA.VALUE] is Dictionary): return
+			_account_notification(request[ENUMS.MESSAGE_DATA.VALUE])
+		ENUMS.MESSAGE_TYPE.PARTY_UPDATED:
+			if request.size() <= ENUMS.MESSAGE_DATA.VALUE or !(request[ENUMS.MESSAGE_DATA.VALUE] is Dictionary): return
+			party_controller.updated(request[ENUMS.MESSAGE_DATA.VALUE])
+		ENUMS.MESSAGE_TYPE.PARTY_JOIN_FAILED:
+			if request.size() <= ENUMS.MESSAGE_DATA.VALUE2: return
+			party_controller.join_failed(str(request[ENUMS.MESSAGE_DATA.VALUE]), int(request[ENUMS.MESSAGE_DATA.VALUE2]))
+		ENUMS.MESSAGE_TYPE.PARTY_LEFT:
+			if request.size() <= ENUMS.MESSAGE_DATA.VALUE: return
+			party_controller.left(int(request[ENUMS.MESSAGE_DATA.VALUE]))
+		ENUMS.MESSAGE_TYPE.PARTY_SWITCH_SERVER:
+			if request.size() <= ENUMS.MESSAGE_DATA.VALUE or !(request[ENUMS.MESSAGE_DATA.VALUE] is Dictionary): return
+			party_controller.switch_server(request[ENUMS.MESSAGE_DATA.VALUE])
+
+func _account_notification(data : Dictionary) -> void:
+	var from_username : String = str(data.get("From", ""))
+	match int(data.get("Type", -1)):
+		ENUMS.NOTIFICATION_TYPE.LOGIN_ELSEWHERE:
+			GDSync.account_logged_in_elsewhere.emit()
+		ENUMS.NOTIFICATION_TYPE.FRIEND_REQUEST:
+			GDSync.account_friend_request_received.emit(from_username)
+		ENUMS.NOTIFICATION_TYPE.FRIEND_ACCEPTED:
+			GDSync.account_friend_request_accepted.emit(from_username)
+		ENUMS.NOTIFICATION_TYPE.LOBBY_INVITE:
+			GDSync.account_lobby_invite_received.emit(from_username, str(data.get("LobbyName", "")), str(data.get("Password", "")))
+		ENUMS.NOTIFICATION_TYPE.PARTY_INVITE:
+			GDSync.account_party_invite_received.emit(from_username, str(data.get("Code", "")))
 
 func handle_critical_error(error : int) -> void:
 	if error < 0 or error >= ENUMS.CRITICAL_ERROR.keys().size():
@@ -802,7 +861,7 @@ func set_variable(request : Array) -> void:
 			push_error("Attempted to set a protected property \""+property_name+"\" on "+id+", please expose it using GDSync.expose_property() or GDSync.expose_node()/GDSync.expose_resource().")
 			return
 	if !session_controller.object_is_exposed(object):
-		if !session_controller.is_caller_permitted(session_controller.get_property_permission(object, property_name)):
+		if !session_controller.is_caller_permitted(session_controller.get_property_permission(object, property_name), -1, object):
 			session_controller.end_incoming_request()
 			return
 	if !property_name in object:
@@ -845,12 +904,14 @@ func call_function(request : Array) -> void:
 		return
 	if connection_controller.PROTECTED:
 		if !session_controller.object_is_exposed(object) and !session_controller.function_is_exposed(object, function_name):
+			function_name = object.get_meta("RenamedFunctions", {}).get(function_name, function_name)
+		if !session_controller.object_is_exposed(object) and !session_controller.function_is_exposed(object, function_name):
 			session_controller.end_incoming_request()
 			logger.write_error("Call function failed since the object or function was not exposed. <"+id+"><"+function_name+">")
 			push_error("Attempted to call a protected function \""+function_name+"\" on "+id+", please expose it using GDSync.expose_func() or GDSync.expose_node()/GDSync.expose_resource().")
 			return
 	if !session_controller.object_is_exposed(object):
-		if !session_controller.is_caller_permitted(session_controller.get_function_permission(object, function_name)):
+		if !session_controller.is_caller_permitted(session_controller.get_function_permission(object, function_name), -1, object):
 			session_controller.end_incoming_request()
 			return
 	if !object.has_method(function_name):
@@ -925,8 +986,17 @@ func apply_settings() -> void:
 		ENUMS.SETTING.API_VERSION,
 		connection_controller.API_VERSION
 	]
+	var client_options_request : Array = [
+		ENUMS.REQUEST_TYPE.SET_SETTING,
+		ENUMS.SETTING.CLIENT_OPTIONS,
+		{
+			"UniqueUsernames": connection_controller.UNIQUE_USERNAMES,
+			"HostMigration": connection_controller.HOST_MIGRATION,
+		}
+	]
 	
 	requestsSERV.append(api_version_request)
+	requestsSERV.append(client_options_request)
 	
 	settings_applied = true
 	logger.write_log("Applying settings.")
@@ -942,7 +1012,7 @@ func secure_connection() -> void:
 	await self.packets_processed
 	if connection_generation != connection_controller.connection_i:
 		return
-	await get_tree().create_timer(0.5).timeout
+	await get_tree().process_frame
 	if connection_generation != connection_controller.connection_i:
 		return
 	connection_controller.status = ENUMS.CONNECTION_STATUS.CONNECTION_SECURED
@@ -953,6 +1023,8 @@ func secure_connection() -> void:
 	GDSync.emit_signal("connected")
 
 func create_set_var_request(object : Object, variable_name : String, client_id : int, reliable : bool) -> void:
+	if !_gameplay_sync_allowed:
+		return
 	var request : Array = []
 	var id : String
 	
@@ -1001,7 +1073,9 @@ func create_set_var_request(object : Object, variable_name : String, client_id :
 	_queue_client_request(request, reliable)
 
 func _queue_client_request(request : Array, reliable : bool) -> void:
-	if connection_controller.is_web_export:
+	if !_gameplay_sync_allowed:
+		return
+	if connection_controller.uses_web_hub():
 		reliable = true
 	if reliable:
 		requestsRUDP.append(request)
@@ -1009,6 +1083,8 @@ func _queue_client_request(request : Array, reliable : bool) -> void:
 		requestsUDP.append(request)
 
 func create_function_call_request(function : Callable, parameters : Array, client_id : int, reliable : bool, permission_override : int = -1) -> void:
+	if !_gameplay_sync_allowed:
+		return
 	var object : Object = function.get_object()
 	var function_name : String = function.get_method()
 	var request : Array = []
@@ -1065,6 +1141,8 @@ func create_nodepath_cache(node_path : String, name : String) -> void:
 		await get_tree().create_timer(30.0).timeout
 		node_path_cache_temp.erase(key)
 		return
+	if !_gameplay_sync_allowed:
+		return
 	
 	var request : Array = [
 		ENUMS.REQUEST_TYPE.CACHE_NODE_PATH,
@@ -1075,6 +1153,8 @@ func create_nodepath_cache(node_path : String, name : String) -> void:
 	logger.write_log("Creating NodePath cache. <"+node_path+">")
 
 func create_erase_nodepath_cache_request(index : int) -> void:
+	if !_gameplay_sync_allowed:
+		return
 	var request : Array = [
 		ENUMS.REQUEST_TYPE.ERASE_NODE_PATH_CACHE,
 		index
@@ -1091,6 +1171,8 @@ func create_name_cache(node_path : String, name : String) -> void:
 		await get_tree().create_timer(30.0).timeout
 		name_cache_temp.erase(key)
 		return
+	if !_gameplay_sync_allowed:
+		return
 	
 	var request : Array = [
 		ENUMS.REQUEST_TYPE.CACHE_NAME,
@@ -1101,6 +1183,8 @@ func create_name_cache(node_path : String, name : String) -> void:
 	logger.write_log("Creating name cache. <"+name+">")
 
 func create_erase_name_cache_request(index : int) -> void:
+	if !_gameplay_sync_allowed:
+		return
 	var request : Array = [
 		ENUMS.REQUEST_TYPE.ERASE_NAME_CACHE,
 		index
@@ -1108,10 +1192,12 @@ func create_erase_name_cache_request(index : int) -> void:
 	
 	requestsSERV.append(request)
 
-func get_public_lobbies() -> void:
+func get_public_lobbies(tags : Dictionary = {}) -> void:
 	var request : Array = [
 		ENUMS.REQUEST_TYPE.GET_PUBLIC_LOBBIES
 	]
+	if !tags.is_empty():
+		request.append(tags)
 	
 	requestsSERV.append(request)
 	logger.write_log("Getting public lobbies.")
@@ -1140,13 +1226,17 @@ func get_public_lobby(lobby_name : String) -> void:
 func create_new_lobby_request(name : String, password : String, public : bool, playerLimit : int, tags : Dictionary, data : Dictionary) -> void:
 	if var_to_bytes(tags).size() > 2048:
 		process_message.call_deferred([
+			int(ENUMS.REQUEST_TYPE.MESSAGE),
 			ENUMS.MESSAGE_TYPE.LOBBY_CREATION_FAILED,
+			name,
 			ENUMS.LOBBY_CREATION_ERROR.TAGS_TOO_LARGE
 		])
 		return
 	if var_to_bytes(data).size() > 2048:
 		process_message.call_deferred([
+			int(ENUMS.REQUEST_TYPE.MESSAGE),
 			ENUMS.MESSAGE_TYPE.LOBBY_CREATION_FAILED,
+			name,
 			ENUMS.LOBBY_CREATION_ERROR.DATA_TOO_LARGE
 		])
 		return
@@ -1327,6 +1417,8 @@ func create_erase_lobby_data_request(name : String) -> void:
 	logger.write_log("Erasing lobby data. <"+str(name)+">")
 
 func set_gdsync_owner(node : Node, owner) -> void:
+	if !_gameplay_sync_allowed:
+		return
 	var request : Array = [
 		ENUMS.REQUEST_TYPE.SET_GDSYNC_OWNER,
 		String(node.get_path()),
@@ -1354,3 +1446,62 @@ func kick_player(client_id : int, reason : String = "") -> void:
 	
 	requestsSERV.append(request)
 	logger.write_log("Kicking player. <"+str(client_id)+"> Reason: <"+reason+">")
+
+func ban_player(client_id : int, reason : String = "") -> void:
+	var request : Array = [
+		ENUMS.REQUEST_TYPE.BAN_PLAYER,
+		client_id
+	]
+	if !reason.is_empty():
+		request.append(reason)
+	
+	requestsSERV.append(request)
+	logger.write_log("Banning player. <"+str(client_id)+"> Reason: <"+reason+">")
+
+func create_record_statistics_request(entries : Array, refused : Array = []) -> void:
+	requestsSERV.append([
+		ENUMS.REQUEST_TYPE.RECORD_STATISTICS,
+		entries,
+		refused
+	])
+
+func create_set_account_request(database : String, account : String) -> void:
+	requestsSERV.append([
+		ENUMS.REQUEST_TYPE.SET_ACCOUNT,
+		database,
+		account
+	])
+
+func create_party_request(max_size : int, open : bool, data : Dictionary) -> void:
+	requestsSERV.append([
+		ENUMS.REQUEST_TYPE.PARTY_CREATE,
+		max_size,
+		open,
+		data
+	])
+	logger.write_log("Creating party.")
+
+func create_party_join_request(code : String) -> void:
+	requestsSERV.append([
+		ENUMS.REQUEST_TYPE.PARTY_JOIN,
+		code
+	])
+	logger.write_log("Joining party. <"+code+">")
+
+func create_party_leave_request() -> void:
+	requestsSERV.append([ENUMS.REQUEST_TYPE.PARTY_LEAVE])
+
+func create_party_kick_request(client_id : int) -> void:
+	requestsSERV.append([ENUMS.REQUEST_TYPE.PARTY_KICK, client_id])
+
+func create_party_set_leader_request(client_id : int) -> void:
+	requestsSERV.append([ENUMS.REQUEST_TYPE.PARTY_SET_LEADER, client_id])
+
+func create_party_set_data_request(key : String, value) -> void:
+	requestsSERV.append([ENUMS.REQUEST_TYPE.PARTY_SET_DATA, key, value])
+
+func create_party_set_open_request(open : bool) -> void:
+	requestsSERV.append([ENUMS.REQUEST_TYPE.PARTY_SET_OPEN, open])
+
+func create_party_invite_request(username : String) -> void:
+	requestsSERV.append([ENUMS.REQUEST_TYPE.PARTY_INVITE, username])

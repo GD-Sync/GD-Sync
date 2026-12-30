@@ -1,0 +1,166 @@
+[gd_scene load_steps=2 format=3 uid="uid://4gjiei2bx25cu"]
+
+[ext_resource type="Script" path="res://GD-SyncTemplates/Party/party.gd" id="1_emvge"]
+
+[node name="Party" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_emvge")
+
+[node name="PanelContainer" type="PanelContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="MarginContainer" type="MarginContainer" parent="PanelContainer"]
+layout_mode = 2
+theme_override_constants/margin_left = 16
+theme_override_constants/margin_top = 16
+theme_override_constants/margin_right = 16
+theme_override_constants/margin_bottom = 16
+
+[node name="VBoxContainer" type="VBoxContainer" parent="PanelContainer/MarginContainer"]
+layout_mode = 2
+
+[node name="Title" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 24
+text = "Party"
+
+[node name="HSeparator" type="HSeparator" parent="PanelContainer/MarginContainer/VBoxContainer"]
+layout_mode = 2
+
+[node name="NoParty" type="CenterContainer" parent="PanelContainer/MarginContainer/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="VBoxContainer" type="VBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/NoParty"]
+layout_mode = 2
+custom_minimum_size = Vector2(360, 0)
+
+[node name="CreateButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "CREATE PARTY"
+
+[node name="Or" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer"]
+layout_mode = 2
+text = "or join with a code"
+horizontal_alignment = 1
+
+[node name="Join" type="HBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer"]
+layout_mode = 2
+
+[node name="CodeInput" type="LineEdit" parent="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer/Join"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "Party code"
+
+[node name="JoinButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer/Join"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "JOIN"
+
+[node name="InParty" type="VBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="CodeBox" type="HBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/InParty"]
+layout_mode = 2
+
+[node name="CodeTitle" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/CodeBox"]
+layout_mode = 2
+text = "Code:"
+
+[node name="Code" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/CodeBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 24
+text = "ABC123"
+
+[node name="CopyButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/CodeBox"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "COPY"
+
+[node name="Space" type="Control" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/CodeBox"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="MemberCount" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/CodeBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "0/0"
+
+[node name="Invite" type="HBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/InParty"]
+layout_mode = 2
+
+[node name="InviteInput" type="LineEdit" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/Invite"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "Username to invite"
+
+[node name="InviteButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/Invite"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "INVITE"
+
+[node name="HSeparator" type="HSeparator" parent="PanelContainer/MarginContainer/VBoxContainer/InParty"]
+layout_mode = 2
+
+[node name="ScrollContainer" type="ScrollContainer" parent="PanelContainer/MarginContainer/VBoxContainer/InParty"]
+layout_mode = 2
+size_flags_vertical = 3
+horizontal_scroll_mode = 0
+
+[node name="MemberList" type="VBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/ScrollContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+
+[node name="Buttons" type="HBoxContainer" parent="PanelContainer/MarginContainer/VBoxContainer/InParty"]
+layout_mode = 2
+
+[node name="LeaveButton" type="Button" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(160, 40)
+text = "LEAVE"
+
+[node name="Space" type="Control" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/Buttons"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="OpenButton" type="CheckButton" parent="PanelContainer/MarginContainer/VBoxContainer/InParty/Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Anyone with the code can join"
+
+[node name="StatusText" type="Label" parent="PanelContainer/MarginContainer/VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+autowrap_mode = 2
+horizontal_alignment = 1
+
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer/CreateButton" to="." method="_on_create_button_pressed"]
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/NoParty/VBoxContainer/Join/JoinButton" to="." method="_on_join_button_pressed"]
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/InParty/CodeBox/CopyButton" to="." method="_on_copy_button_pressed"]
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/InParty/Invite/InviteButton" to="." method="_on_invite_button_pressed"]
+[connection signal="pressed" from="PanelContainer/MarginContainer/VBoxContainer/InParty/Buttons/LeaveButton" to="." method="_on_leave_button_pressed"]
+[connection signal="toggled" from="PanelContainer/MarginContainer/VBoxContainer/InParty/Buttons/OpenButton" to="." method="_on_open_button_toggled"]

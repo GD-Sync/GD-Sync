@@ -1,0 +1,35 @@
+[gd_scene load_steps=2 format=3 uid="uid://aj0v1dqumpoy0"]
+
+[ext_resource type="Script" path="res://GD-SyncTemplates/Friends/invitation_label.gd" id="1_6eoih"]
+
+[node name="InvitationLabel" type="HBoxContainer"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+size_flags_horizontal = 3
+script = ExtResource("1_6eoih")
+
+[node name="Text" type="Label" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Someone invites you"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="AcceptButton" type="Button" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "JOIN"
+
+[node name="DeclineButton" type="Button" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(100, 40)
+text = "DECLINE"
+
+[connection signal="pressed" from="AcceptButton" to="." method="_on_accept_button_pressed"]
+[connection signal="pressed" from="DeclineButton" to="." method="_on_decline_button_pressed"]
