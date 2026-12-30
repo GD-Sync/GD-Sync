@@ -73,9 +73,11 @@ var active_scene_change : String = ""
 var scene_ready_list : Array[int] = []
 var _scene_change_elapsed : float = 0.0
 var _scene_change_resolved : bool = false
+var _scene_swap_elapsed : float = 0.0
 
 const _SCENE_CHANGE_TIMEOUT : float = 30.0
 const _SCENE_CHANGE_CLIENT_TIMEOUT : float = 40.0
+const _SCENE_SWAP_TIMEOUT : float = 1.0
 
 var ping_sessions : Dictionary = {}
 
@@ -104,8 +106,7 @@ func _ready() -> void:
 	GDSync.host_changed.connect(host_changed)
 	
 	get_tree().scene_changed.connect(_on_scene_change)
-	current_scene = get_tree().current_scene
-	current_scene.tree_exiting.connect(_on_old_scene_exiting)
+	_track_current_scene()
 	
 	randomize()
 	_set_synced_time(randf_range(0, 1000))
@@ -123,6 +124,7 @@ func get_synced_time() -> float:
 
 func _process(delta):
 	_process_scene_change(delta)
+	_process_scene_swap(delta)
 	if !GDSync.is_active(): return
 	handle_events()
 
@@ -707,12 +709,25 @@ func disconnect_gdsync_owner_changed(node : Node, callable : Callable) -> void:
 
 func _on_scene_change() -> void:
 	request_processor.end_scene_swap()
+	_track_current_scene()
+
+func _track_current_scene() -> void:
 	current_scene = get_tree().current_scene
-	current_scene.tree_exiting.connect(_on_old_scene_exiting)
+	if current_scene == null: return
+	if !current_scene.tree_exiting.is_connected(_on_old_scene_exiting):
+		current_scene.tree_exiting.connect(_on_old_scene_exiting)
 
 func _on_old_scene_exiting() -> void:
 	current_scene.tree_exiting.disconnect(_on_old_scene_exiting)
+	_scene_swap_elapsed = 0.0
 	request_processor.begin_scene_swap()
+
+func _process_scene_swap(delta : float) -> void:
+	if active_scene_change != "" or !request_processor.is_scene_swapping(): return
+	
+	_scene_swap_elapsed += delta
+	if get_tree().current_scene == null and _scene_swap_elapsed < _SCENE_SWAP_TIMEOUT: return
+	_on_scene_change()
 
 func change_scene(scene_path : String) -> void:
 	GDSync.call_func(load_scene, scene_path)
@@ -759,8 +774,9 @@ func load_scene(scene_path : String) -> void:
 	)
 	
 	tree.root.add_child(new_scene)
-	tree.root.remove_child(old_scene)
-	old_scene.free()
+	if old_scene != null:
+		tree.root.remove_child(old_scene)
+		old_scene.free()
 	
 	tree.current_scene = new_scene
 	
@@ -837,8 +853,8 @@ func instantiate_threaded(tree : SceneTree, packed_scene : PackedScene) -> Node:
 	else:
 		var thread : Thread = Thread.new()
 		
-		var callable : Callable = func instantiate(packed_scene : PackedScene):
-			return packed_scene.instantiate()
+		var callable : Callable = func instantiate(scene : PackedScene):
+			return scene.instantiate()
 		
 		thread.start(
 			callable.bind(packed_scene)

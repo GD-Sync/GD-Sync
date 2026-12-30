@@ -530,6 +530,9 @@ const _SCENE_SWAP_HANDSHAKE : PackedStringArray = [
 	"switch_scene_failed",
 ]
 
+func is_scene_swapping() -> bool:
+	return _scene_swap_holding
+
 func begin_scene_swap() -> void:
 	_scene_swap_holding = true
 
