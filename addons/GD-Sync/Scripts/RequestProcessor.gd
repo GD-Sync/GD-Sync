@@ -933,7 +933,9 @@ func call_function(request : Array) -> void:
 func set_gdsync_owner_remote(node_path : String, owner) -> void:
 	if get_tree().current_scene != null:
 		var node : Node = get_node_or_null(node_path)
-		if node == null: return
+		if node == null:
+			session_controller.owner_cache[node_path] = owner
+			return
 		session_controller.set_gdsync_owner_remote(node, owner)
 	else:
 		session_controller.set_gdsync_owner_delayed(node_path, owner)

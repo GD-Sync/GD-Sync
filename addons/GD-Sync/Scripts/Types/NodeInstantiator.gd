@@ -235,6 +235,7 @@ func _spawn_remote(parent : Node, id : int, changed_properties : Dictionary) -> 
 	for name in changed_properties:
 		node.set(name, changed_properties[name])
 	
+	GDSync._session_controller.apply_cached_owners(node)
 	node.propagate_call("_multiplayer_ready")
 	node_instantiated.emit(node)
 

@@ -668,6 +668,12 @@ func set_gdsync_owner_delayed(node_path : String, owner) -> void:
 	
 	set_from_owner_cache(node_path)
 
+func apply_cached_owners(node : Node) -> void:
+	var path : String = str(node.get_path())
+	for node_path in owner_cache.keys():
+		if node_path == path or node_path.begins_with(path + "/"):
+			set_from_owner_cache(node_path)
+
 func set_from_owner_cache(node_path : String) -> void:
 	if !owner_cache.has(node_path): return
 	var owner = owner_cache[node_path]

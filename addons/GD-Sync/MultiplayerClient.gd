@@ -392,6 +392,10 @@ func _ready():
 ##     print("Disconnected from GD-Sync.")
 ## [/codeblock]
 func start_multiplayer() -> void:
+	if !is_node_ready():
+		if !ready.is_connected(start_multiplayer): ready.connect(start_multiplayer, CONNECT_ONE_SHOT)
+		return
+	
 	_connection_controller.start_multiplayer()
 
 ## An alternative for get_tree().quit(). Only use if you log into a GD-Sync account using [method account_login].
@@ -407,6 +411,10 @@ func quit() -> void:
 ## [br][br]If successful, [signal connected] will be emitted.
 ## If not, [signal connection_failed] will be emitted.
 func start_local_multiplayer() -> void:
+	if !is_node_ready():
+		if !ready.is_connected(start_local_multiplayer): ready.connect(start_local_multiplayer, CONNECT_ONE_SHOT)
+		return
+	
 	_connection_controller.start_local_multiplayer()
 
 ## Stops the GD-Sync plugin. This will break any existing connections and disable the multiplayer.
